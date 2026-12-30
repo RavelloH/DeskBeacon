@@ -5,6 +5,7 @@ import { ClientDaemon, configPath, saveConfig } from '../../client/dist/daemon.j
 import {localSecret,solveCap} from './cap-e2e-helper.mjs';
 const base = process.env.DESKBEACON_E2E_URL ?? 'http://127.0.0.1:8787';
 const baselineDirectory = process.env.DESKBEACON_BASELINE_DIR;
+const baselineGui = process.env.DESKBEACON_BASELINE_GUI === '1';
 if (baselineDirectory && (!process.env.DESKBEACON_DATA_DIR || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base))) {
  throw Error('Baseline requires DESKBEACON_DATA_DIR and a loopback Worker URL');
 }
@@ -135,7 +136,7 @@ const config = {
  accessTokenExpiresAt: Date.now() + device.expires_in * 1000,
 };
 if (baselineDirectory) {
- saveConfig({ ...config, desktopMode: 'headless_only', desktopCursor: false });
+ saveConfig({ ...config, desktopMode: baselineGui ? 'headed_allowed' : 'headless_only', desktopCursor: false });
 }
 const daemon = new ClientDaemon(config);
 try{
@@ -149,7 +150,7 @@ try{
    request: (...args) => mcp(agent.access_token, ...args),
    deviceId: device.clientId,
    directory: baselineDirectory,
-   gui: process.env.DESKBEACON_BASELINE_GUI === '1',
+   gui: baselineGui,
   });
  } else {
   await testExistingWorkflow();

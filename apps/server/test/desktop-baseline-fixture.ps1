@@ -68,7 +68,9 @@ function Save-FixtureState {
     $tempState = $statePath + '.tmp'
     [IO.File]::WriteAllText($tempState, $json)
     if ([IO.File]::Exists($statePath)) {
-        [IO.File]::Replace($tempState, $statePath, $null)
+        $backupState = $statePath + '.bak'
+        [IO.File]::Replace($tempState, $statePath, $backupState)
+        [IO.File]::Delete($backupState)
     } else {
         [IO.File]::Move($tempState, $statePath)
     }

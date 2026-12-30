@@ -17,7 +17,7 @@ export async function captureLegacyBaseline({ request, deviceId, directory, gui 
   const workflows = [];
   let id = 1000;
   let workflow;
-  const call = async (name, args = {}, verify) => {
+  const call = async (name, args = {}, { verify, recordError = false } = {}) => {
     const start = performance.now();
     const event = { workflow, name, retry: false };
     events.push(event);
@@ -32,7 +32,7 @@ export async function captureLegacyBaseline({ request, deviceId, directory, gui 
       const structured = result?.structuredContent;
       event.error = structured?.code ?? error?.code ?? (result?.isError ? 'MCP_TOOL_ERROR' : null);
       assert.equal(answer.status, 200, name);
-      assert.ok(result && !event.error, name + ': ' + event.error);
+      assert.ok(result && (!event.error || recordError), name + ': ' + event.error);
       verify?.(result);
       return structured;
     } catch (failure) {
@@ -181,6 +181,6 @@ export async function captureLegacyBaseline({ request, deviceId, directory, gui 
     assert.ok(!workflows.some(({ outcome }) => outcome === 'fail'), 'See workflows.json for failures');
   } finally {
     await new Promise(resolve => server.close(resolve));
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
   }
 }
