@@ -77,6 +77,18 @@ https://deskbeacon.your-account.workers.dev/mcp
 
 按提示授权后，就可以让 AI 查看已连接的设备或执行操作。如果连接了多台电脑，请在请求中明确指定目标设备。
 
+### 4. 查找和调用工具
+
+在 AI 客户端刷新 DeskBeacon 的工具列表。让 AI 先用 `device` 的 `list` 动作找到设备，再按需查询 `help`。例如，查询 `help({"tool":"fs","action":"read"})` 可查看文件读取的字段、限制和示例。
+
+直接调用 MCP 工具时，在顶层填写 `action` 和目标 `deviceId`，将动作参数放入 `args`。以下用 `fs` 读取一个文件。
+
+```json
+{"deviceId":"<设备 ID>","action":"read","args":{"path":"notes.txt","maxLines":50}}
+```
+
+已有脚本可在同一个 `/mcp` 地址继续使用旧工具名和参数。MCP 客户端刷新后会显示功能域工具。
+
 ## 常用命令
 
 | 命令 | 用途 |
@@ -112,7 +124,7 @@ https://deskbeacon.your-account.workers.dev/mcp
 
 ## 桌面控制
 
-DeskBeacon 默认安装桌面自动化依赖，但不会随终端界面或后台 Runtime 启动而加载它；只有调用 `desktop_*` 等相关工具、或使用 `screen_capture` 截取应用/窗口时，才会检查平台、权限并按需执行原生程序。
+DeskBeacon 默认安装桌面自动化依赖。使用 `desktop` 观察界面和截图，使用 `desktop_control` 操作窗口和控件。桌面功能会在调用时检查平台和权限。
 
 桌面控制支持 Windows、macOS 及满足原生运行条件的 Linux 图形会话；不支持的系统（如 Android / Termux）会返回明确错误，不影响文件、命令或网络工具。普通截图仍使用 DeskBeacon 原有实现。
 
@@ -128,7 +140,7 @@ deskbeacon config desktop-cursor true
 deskbeacon config desktop-cursor false
 ```
 
-`observe_only` 只允许观察界面；`headless_only` 允许语义控件操作；`headed_allowed` 额外允许 Agent 显式请求真实键鼠输入。`desktop_app` 启动应用时可以通过 `launchArgs` 传入文档路径，并通过 `launchState` 分别确认进程启动、窗口出现和前台焦点；Ref 会绑定到当前 Agent 授权和会话，无法直接使用其他 Agent 的 Snapshot Ref。多 Agent Cursor Overlay 默认允许显示，但仍只在遇到实际 Desktop 调用时按需创建，不会随 DeskBeacon 启动；关闭后会回收运行中的共享可视化 Session。截图和无障碍快照可能包含敏感内容，请仅将设备授权给可信的 Agent。
+`observe_only` 只允许观察界面。`headless_only` 允许语义控件操作。`headed_allowed` 额外允许 Agent 显式请求真实键鼠输入。调用 `desktop_control` 的 `app` 动作时，在 `args` 中提供 `action: "launch"`，可用 `launchArgs` 传入文档路径。`launchState` 分别报告进程启动、窗口出现和前台焦点。Ref 绑定到当前 Agent 授权和会话。多 Agent Cursor Overlay 默认在实际桌面调用时按需显示，可通过本机设置关闭。截图和无障碍快照可能包含敏感内容，请仅将设备授权给可信的 Agent。
 
 ## 更新与排查
 
