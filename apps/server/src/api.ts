@@ -7,6 +7,8 @@ import { resolveActorName } from "./oauth-actor.js";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import {listOwnerGrants,activeDeviceClientIds} from "./device-authorizations.js";
 import { getMcpHelp, listMcpTools, resolveMcpCall } from "./mcp-registry.js";
+import { parseRemoteRequest } from "./remote-transfer-contract.js";
+import { r2Settings } from "./remote-transfer-r2.js";
 
 type ApiCtx = ExecutionContext & { props?: GrantProps; auth?: { scope?: string[]; clientId?: string } };
 const scopeAgent = "deskbeacon:agent", scopeDevice = "deskbeacon:device";
@@ -100,17 +102,33 @@ function mcpResult(result: Record<string, unknown>, operation?: ToolName): CallT
 }
 
 const visibleTools = listMcpTools();
+const toolsWithRemote = listMcpTools(true);
 
-export function makeMcpServer(env: Env, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">): Server {
+export function makeMcpServer(env: Env, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">, ownerId?: string): Server {
   // The SDK's public protocol handlers let aliases share tools/call without publishing a second catalog.
   const server = new Server({ name: 'deskbeacon', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const transfers = ownerId && env.REMOTE_TRANSFERS && r2Settings(env) ? env.REMOTE_TRANSFERS : undefined;
   server.setRequestHandler('tools/list', request => {
     if (request.params?.cursor !== undefined) return { tools: [] };
-    return { tools: visibleTools };
+    return { tools: transfers ? toolsWithRemote : visibleTools };
   });
   server.setRequestHandler('tools/call', async ({ params }) => {
     const input = params.arguments ?? {};
-    if (params.name === 'help') return mcpResult(getMcpHelp(input));
+    if (params.name === 'help') return mcpResult(getMcpHelp(input, Boolean(transfers)));
+    if (params.name === 'remote_transfer') {
+      if (!ownerId || !transfers) return mcpResult(secureError('REMOTE_TRANSFER_NOT_CONFIGURED', 'Remote transfer storage is not configured.'));
+      const call = parseRemoteRequest(input);
+      if (!call) return mcpResult(secureError('INVALID_INPUT', 'Invalid arguments. Call help for remote_transfer and the action.'));
+      const stub = transfers.get(transfers.idFromName(ownerId));
+      try {
+        const response = await stub.fetch('https://transfer.internal/rpc', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ grant: grantId, call }),
+        });
+        return mcpResult(await response.json() as Record<string, unknown>);
+      } catch {
+        return mcpResult(secureError('REMOTE_TRANSFER_UNAVAILABLE', 'Check transfer status before retrying.'));
+      }
+    }
     const call = resolveMcpCall(params.name, input);
     if ('isError' in call) return mcpResult(call);
     const result = await dispatchTool(env, call.operation, call.input, grantId, actorName, oauth);
@@ -127,7 +145,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: ApiCtx, 
     if (props?.kind !== "agent" || !scopes.includes(scopeAgent)) return Response.json({ error: "FORBIDDEN" }, { status: 403 });
     const grantId = props.grantId;
     const actorName = await resolveActorName(oauth, props.actorName, ctx.auth?.clientId);
-    const handler = createMcpHandler(() => makeMcpServer(env, grantId, actorName,oauth), { legacy: "stateless" });
+    const handler = createMcpHandler(() => makeMcpServer(env, grantId, actorName, oauth, props.ownerId), { legacy: "stateless" });
     return handler.fetch(request);
   }
   if (pathname === "/device/connect") {

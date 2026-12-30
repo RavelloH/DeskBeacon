@@ -45,6 +45,10 @@
       {
         "name": "DEVICE_SESSIONS",
         "class_name": "DeviceSession"
+      },
+      {
+        "name": "REMOTE_TRANSFERS",
+        "class_name": "RemoteTransfers"
       }
     ]
   },
@@ -52,6 +56,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["DeviceSession"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["RemoteTransfers"]
     }
   ]
 }

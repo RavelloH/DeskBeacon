@@ -3,6 +3,7 @@ import {appendFileSync,mkdirSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {diagnosticDataDir,logsDir} from './diagnostics-paths.js';
 import {pruneCrashSnapshots} from './diagnostic-retention.js';
+import {redactRemoteSecrets} from '@deskbeacon/protocol';
 export {diagnosticDataDir,logsDir} from './diagnostics-paths.js';
 const dataDir=diagnosticDataDir;
 export type LogDomain='service'|'runtime'|'connection'|'execution'|'migration'|'security'|'tui';
@@ -31,7 +32,7 @@ function sanitize(input:unknown,budget:SanitizeBudget={nodes:0,chars:0},depth=0)
   if(remaining<=0)return '[truncated]';
   const value=input.slice(0,Math.min(MAX_SANITIZED_STRING,remaining));
   budget.chars+=value.length;
-  return value.replace(tokenInText,(_,bearer,prefix)=>bearer?bearer+'[redacted]':prefix+'[redacted]');
+  return redactRemoteSecrets(value).replace(tokenInText,(_,bearer,prefix)=>bearer?bearer+'[redacted]':prefix+'[redacted]');
  }
  if(typeof input==='number'||typeof input==='boolean'||input===null)return input;
  if(input instanceof Error)return{type:input.name.slice(0,96),message:sanitize(input.message,budget,depth+1),stack:sanitize(input.stack??'',budget,depth+1)};
@@ -44,7 +45,7 @@ function sanitize(input:unknown,budget:SanitizeBudget={nodes:0,chars:0},depth=0)
    if(count>=40){result.__truncated__=true;break;}
    count++;
    const safeKey=key.slice(0,96);
-   if(secrets.test(key)){result[safeKey]='[redacted]';continue;}
+   if(secrets.test(key)||/^x-amz-/i.test(key)){result[safeKey]='[redacted]';continue;}
    try{result[safeKey]=sanitize((input as Record<string,unknown>)[key],budget,depth+1);}
    catch{result[safeKey]='[unreadable]';}
   }

@@ -89,6 +89,28 @@ https://deskbeacon.your-account.workers.dev/mcp
 
 已有脚本可在同一个 `/mcp` 地址继续使用旧工具名和参数。MCP 客户端刷新后会显示功能域工具。
 
+### 5. 配置远程文件交换（可选）
+
+小文件可继续使用 `transfer`。如需交换较大的文件，在 Cloudflare R2 创建私有 bucket，再为该 bucket 创建仅有对象读写权限的 R2 API token。在部署 DeskBeacon 的 Worker 中添加下列配置。
+
+| Worker 配置 | 填写内容 |
+| --- | --- |
+| `R2_REMOTE_ACCOUNT_ID` | R2 所在的 Cloudflare 账号 ID |
+| `R2_REMOTE_BUCKET` | 私有 bucket 名称 |
+| `R2_REMOTE_ACCESS_KEY_ID` | R2 S3 Access Key ID |
+| `R2_REMOTE_SECRET_ACCESS_KEY` | R2 S3 Secret Access Key，设为 Worker secret |
+
+刷新 MCP 工具后，用 `help({"tool":"remote_transfer"})` 查看可用动作。可按以下流程交换文件。
+
+1. 用 `create` 提交文件名、准确大小和用途说明。可以提供源文件的 SHA-256。
+2. 用签发的 PUT 地址直传 R2，发送签发响应要求的请求头。大文件可用 Multipart，先用 `upload_urls` 领取分片地址，再用 `complete` 的 `upload` 阶段确认上传。
+3. 用 `download` 获取临时 GET 地址。下载到临时路径，核对大小和 SHA-256 后再移动到目标文件。仅允许覆盖你明确授权的文件。
+4. 通过 `complete` 的 `download` 阶段报告实际接收结果。默认在确认成功后清理远端对象。如果要分发给多个设备，创建时选择 `retain`，用完后调用 `delete`。
+
+对象默认保留 24 小时，最长 7 天。单个链接默认最多 1 小时，可在对象有效期内续签。启用 bucket 生命周期规则兜底清理过期对象和未完成分片，并确保规则期限覆盖所配置的对象保留期。关闭交换配置前，请先清理现有传输并确认分片和对象均已回收。
+
+临时链接相当于短期凭证。AI 客户端的工具历史可能包含链接。通过设备执行上传或下载命令时，将链接放在命令的环境变量里，避免回显链接。下载确认来自实际接收方，文件内容需在接收端校验。
+
 ## 常用命令
 
 | 命令 | 用途 |

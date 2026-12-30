@@ -5,9 +5,10 @@ import {manageRoute} from "./manage.js";
 import { handlePairRequest } from "./pairing.js";
 import { handleApiRequest } from "./api.js";
 import { DeviceSession } from "./device-session.js";
+import { RemoteTransfers } from "./remote-transfers.js";
 import type { Env, GrantProps } from "./env.js";
 
-export { DeviceSession };
+export { DeviceSession, RemoteTransfers };
 
 /**
  * Keep the original origin audience registered for existing Device grants.

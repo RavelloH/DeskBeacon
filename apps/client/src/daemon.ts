@@ -14,7 +14,7 @@ import { WebSocket } from 'ws';
 import {networkFetch,networkWebSocket} from './outbound-network.js';
 import {availableShells,cpuCount} from './platform-compat.js';
 import si from 'systeminformation';
-import { createPreview, PROTOCOL_VERSION, LIMITS, ProtocolMessageSchema, toolInputSchemas, executeToolBatch, normalizeToolError, type ProtocolMessage, type BatchInput } from '@deskbeacon/protocol';
+import { createPreview, PROTOCOL_VERSION, LIMITS, ProtocolMessageSchema, toolInputSchemas, executeToolBatch, normalizeToolError, redactRemoteSecrets, type ProtocolMessage, type BatchInput } from '@deskbeacon/protocol';
 import { RecordJournal } from './record-journal.js';
 import { TaskSupervisor } from './process.js';
 import { batchActivityInput, batchActivityResult } from './batch-activity.js';
@@ -566,7 +566,7 @@ export class ClientDaemon extends EventEmitter {
     catch(e){this.send({type:'operation.failed',operationId:opId,payload:{code:'LOCAL_STORAGE_ERROR',message:'Unable to persist operation journal',retryable:false}});return;}
     this.supervisor.record(opId,'accepted',{});
     this.operationInFlight.add(opId);
-    const description=String(input.description??tool);
+    const description=redactRemoteSecrets(String(input.description??tool));
     // Input is retained once by RecordJournal; SQLite stores only metadata.
     const started=Date.now();
     const fileAction=['fs_read','fs_write','fs_edit'].includes(tool);
@@ -574,7 +574,7 @@ export class ClientDaemon extends EventEmitter {
     const cwd=String(input.command?.cwd??input.cwd??
       (fileAction&&typeof pathHint==='string'?dirname(pathHint):pathHint)??process.cwd());
     this.db.prepare('INSERT OR REPLACE INTO activity(id,grant_id,actor_name,tool,description,status,time,cwd,request_json,record_path,record_state,outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(opId,m.grantId,actorName,tool,description,(tool==='exec_foreground'||tool.startsWith('desktop_'))?'queued':'running',started,cwd,null,journalPath,'ready','running');
+      .run(opId,m.grantId,actorName,tool,description,(tool==='exec_foreground'||tool.startsWith('desktop_'))?'queued':'running',started,redactRemoteSecrets(cwd),null,journalPath,'ready','running');
     this.activityRevision++;
     this.emit('change');
     // Acceptance is already persisted locally. A disconnect during the ACK

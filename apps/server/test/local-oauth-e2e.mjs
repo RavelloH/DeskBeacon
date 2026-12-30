@@ -158,6 +158,29 @@ try{
    directory: baselineDirectory,
    gui: baselineGui,
   });
+ } else if (process.env.DESKBEACON_REMOTE_E2E === 'recovery') {
+  const { runR2RecoveryE2e } = await import('./remote-transfer-recovery-e2e.mjs');
+  await runR2RecoveryE2e({
+   base, request: (...args) => mcp(agent.access_token, ...args),
+   secondAgent: (...args) => mcp(agentSingle.access_token, ...args),
+   secondClientId: agentSingle.clientId, evidencePath: process.env.DESKBEACON_REMOTE_EVIDENCE,
+  });
+ } else if (process.env.DESKBEACON_REMOTE_E2E === 'cross') {
+  const { runCrossDeviceE2e } = await import('./remote-transfer-cross-device.mjs');
+  await runCrossDeviceE2e({
+   request: (...args) => mcp(agent.access_token, ...args),
+   deviceId: device.clientId, scratch, evidencePath: process.env.DESKBEACON_REMOTE_EVIDENCE,
+  });
+ } else if (process.env.DESKBEACON_REMOTE_E2E) {
+  const { runRemoteTransferE2e } = await import('./remote-transfer-e2e.mjs');
+  await runRemoteTransferE2e({
+   request: (...args) => mcp(agent.access_token, ...args),
+   secondAgent: (...args) => mcp(agentSingle.access_token, ...args),
+   deviceId: device.clientId, daemon, scratch,
+   evidencePath: process.env.DESKBEACON_REMOTE_EVIDENCE,
+   large: ['large','full'].includes(process.env.DESKBEACON_REMOTE_E2E),
+   expiry: ['expiry','full'].includes(process.env.DESKBEACON_REMOTE_E2E),
+  });
  } else {
   await testExistingWorkflow();
  }
@@ -191,6 +214,15 @@ async function testExistingWorkflow() {
  assert.equal(names.length, new Set(names).size);
  assert.ok(names.includes('exec') && names.includes('help') && names.includes('batch'));
  assert.ok(!names.includes('exec_foreground') && !names.includes('exec_batch'));
+ if (process.env.DESKBEACON_EXPECT_REMOTE_DISABLED === '1') {
+  assert.ok(!names.includes('remote_transfer'));
+  const unavailable=await mcp(agent.access_token,'tools/call',{
+   name:'remote_transfer',arguments:{action:'list'},
+  },807);
+  assert.equal(unavailable.status,200);
+  assert.match(unavailable.raw,/REMOTE_TRANSFER_NOT_CONFIGURED/);
+  console.log('PASS no-R2 deployment keeps its normal catalog and reports explicit unavailability');
+ }
  if (process.env.DESKBEACON_V2_CATALOG_PATH) {
   writeFileSync(process.env.DESKBEACON_V2_CATALOG_PATH, JSON.stringify(catalog.tools), {flag:'wx'});
  }

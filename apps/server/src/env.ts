@@ -3,6 +3,12 @@ export interface Env {
   DEVICE_SESSIONS: DurableObjectNamespace;
   ASSETS: {fetch(request:Request):Promise<Response>};
   SECURITY_RATE_LIMIT: {limit(input:{key:string}):Promise<{success:boolean}>};
+  REMOTE_TRANSFERS?: DurableObjectNamespace;
+  R2_REMOTE_ACCOUNT_ID?: string;
+  R2_REMOTE_BUCKET?: string;
+  R2_REMOTE_ACCESS_KEY_ID?: string;
+  R2_REMOTE_SECRET_ACCESS_KEY?: string;
+  R2_REMOTE_LINK_TTL?: string;
 
   MCP_BASE_URL?: string;
   MCP_AUTH_SECRET: string;

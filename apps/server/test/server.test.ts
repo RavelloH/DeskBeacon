@@ -6,10 +6,17 @@ const parsed=ts.parseConfigFileTextToJson('wrangler.jsonc',readFileSync(new URL(
 if(parsed.error)throw Error(ts.flattenDiagnosticMessageText(parsed.error.messageText,'\n'));
 const wrangler=parsed.config;
 describe('Server static contract',()=>{
- it('declares only OAuth KV and per-device Durable Object bindings',()=>{
+ it('keeps the per-device migration and adds isolated transfer metadata storage',()=>{
   expect(wrangler.kv_namespaces).toHaveLength(1);
   expect(wrangler.kv_namespaces[0].binding).toBe('OAUTH_KV');
-  expect(wrangler.durable_objects.bindings).toEqual([{name:'DEVICE_SESSIONS',class_name:'DeviceSession'}]);
+  expect(wrangler.durable_objects.bindings).toEqual([
+   {name:'DEVICE_SESSIONS',class_name:'DeviceSession'},
+   {name:'REMOTE_TRANSFERS',class_name:'RemoteTransfers'},
+  ]);
+  expect(wrangler.migrations).toEqual([
+   {tag:'v1',new_sqlite_classes:['DeviceSession']},
+   {tag:'v2',new_sqlite_classes:['RemoteTransfers']},
+  ]);
   expect(wrangler.d1_databases).toBeUndefined();
   expect(wrangler.r2_buckets).toBeUndefined();
  });
@@ -22,7 +29,7 @@ describe('Server static contract',()=>{
   expect(TOOL_NAMES).toContain('screen_capture');
  });
  it('includes desktop launch args in the server-visible tool schema',()=>{
-  // The Worker registers toolInputSchemas directly; these fields must survive public schema conversion.
+  // Legacy calls and the public app action both use this canonical input.
   const appSchema=toolInputSchemas.desktop_app;
   expect(appSchema.safeParse({deviceId:'test',action:'launch',app:'notepad',
     launchArgs:['example.txt'],workingDirectory:'C:\\Temp'}).success).toBe(true);

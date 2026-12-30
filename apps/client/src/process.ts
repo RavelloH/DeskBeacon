@@ -12,7 +12,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {RecordJournal} from './record-journal.js';
 import {logEvent,withLogContext} from './diagnostics.js';
 import { ForegroundPool } from './foreground-pool.js';
-import { LIMITS } from '@deskbeacon/protocol';
+import { LIMITS, RemoteSecretFilter, redactRemoteSecrets } from '@deskbeacon/protocol';
 
 export type Input = Record<string,any>;
 type Running = { proc: ChildProcessWithoutNullStreams; id:string; description:string; since:number; out:string; err:string; jobManaged:boolean };
@@ -103,6 +103,7 @@ export class TaskSupervisor{
    });
  }
  private async runProcessWithContext(id:string,description:string,c:Input,timeoutMs:number,fg:boolean){
+   description=redactRemoteSecrets(description);
    const p=shellPlan(c);
    logEvent('execution','process.start_requested','debug',{operationId:id,executionMode:fg?'foreground':'background',program:p.exe,cwd:p.cwd,timeoutMs});
    let child:ChildProcessWithoutNullStreams;
@@ -123,6 +124,25 @@ export class TaskSupervisor{
    // Keep original bytes on disk. Decode once per completed foreground stream
    // so OEM multibyte characters split between data events remain intact.
    const chunks:{stdout:Buffer[];stderr:Buffer[]}={stdout:[],stderr:[]};
+   const redact={stdout:new RemoteSecretFilter(),stderr:new RemoteSecretFilter()};
+   const persist=(stream:'stdout'|'stderr',recorded:Buffer,final=false)=>{
+     // Latin-1 is a one-to-one byte view. Non-credential bytes keep their original encoding.
+     const filtered=Buffer.from(redact[stream].write(recorded.toString('latin1'),final),'latin1');
+     if(!filtered.length)return;
+     if(fg)chunks[stream].push(filtered);
+     if(journaled){
+       try{this.journal!.stream(id,stream,filtered);}catch(e){
+         spawnError='RECORD_WRITE_FAILED: '+String(e);
+         logEvent('execution','journal.write_failed','error',{operationId:id,stream,error:e});
+         void stopTree(child,jobManaged);
+       }
+     }else if(stream==='stdout')outFile?.write(filtered);
+     else errFile?.write(filtered);
+   };
+   const finishCapture=()=>{
+     persist('stdout',Buffer.alloc(0),true);
+     persist('stderr',Buffer.alloc(0),true);
+   };
    const handle=(stream:'stdout'|'stderr',data:Buffer)=>{
      const prior=outputBytes;outputBytes+=data.byteLength;
      if(outputBytes>outputLimit&&fg&&!outputLimitReached){outputLimitReached=true;logEvent('execution','foreground.output_limit','warn',{operationId:id,limitBytes:outputLimit,actualBytes:outputBytes});void stopTree(child,jobManaged);}
@@ -136,16 +156,7 @@ export class TaskSupervisor{
          this.db.prepare('UPDATE background SET '+(isOut?'stdout_truncated':'stderr_truncated')+'=1 WHERE id=?').run(id);
        }
      }
-     if(fg&&recorded.length)chunks[stream].push(recorded);
-     if(recorded.length&&journaled){
-       try{this.journal!.stream(id,stream,recorded);}catch(e){
-         spawnError='RECORD_WRITE_FAILED: '+String(e);
-         logEvent('execution','journal.write_failed','error',{operationId:id,stream,error:e});
-         void stopTree(child,jobManaged);
-       }
-     }
-     else if(isOut){if(recorded.length)outFile?.write(recorded);}
-     else{if(recorded.length)errFile?.write(recorded);}
+     if(recorded.length)persist(stream,recorded);
    };
    child.stdout.on('data',(c:Buffer)=>handle('stdout',c));
    child.stderr.on('data',(c:Buffer)=>handle('stderr',c));
@@ -172,6 +183,7 @@ export class TaskSupervisor{
        .run(id,id,description,child.pid??0,'running',Date.now(),journaled?null:task.out,journaled?null:task.err,journaled?this.journal?.getOpenPath(id)??null:null);
      // Unlike 'exit', 'close' is also emitted after a failed spawn.
      child.on('close',(code)=>{
+       finishCapture();
        this.db.prepare("UPDATE background SET status='exited',exit_code=? WHERE id=?").run(code,id);
        logEvent('execution','background.exited',code===0?'info':'warn',{operationId:id,pid:child.pid,exitCode:code,durationMs:Date.now()-task.since});
        outFile?.end();errFile?.end();this.journal?.processExit(id,code);this.bg.delete(id);this.onChange();
@@ -179,8 +191,9 @@ export class TaskSupervisor{
      return {backgroundTaskId:id,pid:child.pid??null,description,status:'running',cwd:p.cwd,program:p.exe};
    }
    const code=await new Promise<number|null>(resolve=>child.once('close',(code)=>resolve(code)));
-   stdout=decodeOutputText(Buffer.concat(chunks.stdout));
-   stderr=decodeOutputText(Buffer.concat(chunks.stderr));
+   finishCapture();
+   stdout=redactRemoteSecrets(decodeOutputText(Buffer.concat(chunks.stdout)));
+   stderr=redactRemoteSecrets(decodeOutputText(Buffer.concat(chunks.stderr)));
    if(timeout)clearTimeout(timeout);
    outFile?.end();errFile?.end();this.fg.delete(id);this.onChange();
    // The Windows Job launcher itself starts, but a missing target exits 125.

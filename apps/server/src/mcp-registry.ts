@@ -4,6 +4,7 @@ import type { Tool } from '@modelcontextprotocol/server';
 import { AGENT_SCOPE } from './oauth-scopes.js';
 import { domains, readOnly, type Action, type Args } from './mcp-actions.js';
 import { operationDescriptions } from './mcp-operation-descriptions.js';
+import { REMOTE_DESCRIPTION, remoteHelp, remoteTool } from './remote-transfer-contract.js';
 
 type Domain = keyof typeof domains;
 const domainNames = Object.keys(domains) as Domain[];
@@ -118,7 +119,7 @@ export function resolveMcpCall(name: string, input: Args): Dispatch | ToolError 
 }
 
 const helpDescription = 'Discover tools, actions, exact arguments, and examples.';
-export function listMcpTools(): Tool[] {
+export function listMcpTools(withRemote = false): Tool[] {
   return [
     { name: 'help', description: helpDescription, inputSchema: z.toJSONSchema(helpSchema) as Tool['inputSchema'], annotations: readOnly },
     ...domainNames.map(name => {
@@ -136,6 +137,7 @@ export function listMcpTools(): Tool[] {
       };
       return { name, description, inputSchema, annotations };
     }),
+    ...(withRemote ? [remoteTool()] : []),
   ];
 }
 
@@ -178,7 +180,7 @@ function availability(tool: Domain, action: string, deviceRequired: boolean): st
   return deviceRequired ? 'Requires device support for this operation. OS capabilities may vary.' : 'Runs on the server.';
 }
 
-export function getMcpHelp(input: unknown): Args {
+export function getMcpHelp(input: unknown, withRemote = false): Args {
   const parsed = helpSchema.safeParse(input);
   if (!parsed.success) return problem('INVALID_INPUT', 'Expected optional tool and action names.');
   const { tool, action } = parsed.data;
@@ -186,12 +188,19 @@ export function getMcpHelp(input: unknown): Args {
     if (action) return problem('INVALID_INPUT', 'Specify tool when looking up an action.');
     return {
       ...versions,
-      tools: listMcpTools().map(({ name, description }) => ({ name, description })),
+      tools: listMcpTools(withRemote).map(({ name, description }) => ({ name, description })),
       next: 'Call help with tool, then with tool and action.',
     };
   }
   if (tool === 'help' && !action) {
     return { ...versions, tool, description: helpDescription, inputSchema: z.toJSONSchema(helpSchema) };
+  }
+  if (tool === 'remote_transfer') {
+    if (!withRemote) return problem('REMOTE_TRANSFER_NOT_CONFIGURED', 'Remote transfer storage is not configured.');
+    const help = remoteHelp(action);
+    return help
+      ? { ...versions, tool, description: REMOTE_DESCRIPTION, ...help }
+      : problem('UNKNOWN_ACTION', 'Action does not exist. Call help with tool only.');
   }
   if (!isDomain(tool)) return problem('UNKNOWN_TOOL', 'Tool does not exist. Call help without arguments.');
   const { description, actions } = domains[tool];

@@ -1,5 +1,5 @@
 ﻿import { DurableObject } from "cloudflare:workers";
-import { createPreview,previewFromEdges,LIMITS, PROTOCOL_VERSION, ProtocolMessageSchema, type ProtocolMessage } from "@deskbeacon/protocol";
+import { createPreview,previewFromEdges,LIMITS, PROTOCOL_VERSION, ProtocolMessageSchema, RemoteSecretFilter, redactRemoteSecrets, type ProtocolMessage } from "@deskbeacon/protocol";
 import type { Env, DeviceRecord } from "./env.js";
 
 type Waiter = {
@@ -43,6 +43,8 @@ export class DeviceSession extends DurableObject<Env> {
     // Legacy fg_queue tables may exist on upgraded DOs, but are no longer used.
     // The client is the sole owner of admission, queuing and execution slots.
     try{ctx.storage.sql.exec("ALTER TABLE ops ADD COLUMN history_evicted INTEGER DEFAULT 0");}catch{}
+    try{ctx.storage.sql.exec("ALTER TABLE ops ADD COLUMN stdout_filter TEXT");}catch{}
+    try{ctx.storage.sql.exec("ALTER TABLE ops ADD COLUMN stderr_filter TEXT");}catch{}
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping","pong"));
   }
 
@@ -76,7 +78,8 @@ export class DeviceSession extends DurableObject<Env> {
     return this.ctx.storage.sql.exec("SELECT * FROM ops WHERE id=?", id).toArray()[0] as Row | undefined;
   }
   private saveStatus(id:string, status:string, data:unknown=null) {
-    this.ctx.storage.sql.exec("UPDATE ops SET status=?,result=? WHERE id=?", status, data === null ? null : JSON.stringify(data), id);
+    this.ctx.storage.sql.exec("UPDATE ops SET status=?,result=?,stdout_filter=NULL,stderr_filter=NULL WHERE id=?",
+      status, data === null ? null : JSON.stringify(data), id);
   }
 
   private historySize():number {
@@ -291,14 +294,18 @@ export class DeviceSession extends DurableObject<Env> {
     if(!row) return;
     const fg=FG.has(row.tool);
     // Never persist transfer file contents, screenshots, or other binary-bearing tool data.
-    const persist=fg ? result : (status==="completed"?{status:"completed"}:result);
+    const safe=JSON.parse(JSON.stringify(result,(key,value)=>{
+      if(/^x-amz-/i.test(key))return '[redacted]';
+      return typeof value==='string'?redactRemoteSecrets(value):value;
+    })) as Record<string,unknown>;
+    const persist=fg ? safe : (status==="completed"?{status:"completed"}:safe);
     this.saveStatus(id,status,persist);
     const waiter=this.waiters.get(id);
     if(waiter){
       clearTimeout(waiter.timer);
       if(waiter.disconnectTimer)clearTimeout(waiter.disconnectTimer);
       this.waiters.delete(id);
-      const value={operationId:id,...result};
+      const value={operationId:id,...safe};
       waiter.resolve(value);
       for(const subscriber of waiter.subscribers)subscriber(value);
     }
@@ -370,15 +377,24 @@ export class DeviceSession extends DurableObject<Env> {
       if(utf8size(msg.payload.text)>LIMITS.resultChunkBytes) {
         this.finish(msg.operationId,failure("OUTPUT_LIMIT","Text chunk too large"),"failed");return;
       }
-      const pendingBytes=utf8size(msg.payload.text);
+      const {stream,chunkIndex,text}=msg.payload;
+      const column=stream==='stdout'?'stdout_filter':'stderr_filter';
+      const previous=this.ctx.storage.sql.exec("SELECT MAX(idx) AS n FROM chunks WHERE op_id=? AND stream=?",msg.operationId,stream).one() as Row;
+      const previousIndex=previous.n===null?-1:Number(previous.n);
+      if(chunkIndex<=previousIndex)return;
+      if(chunkIndex!==previousIndex+1){
+        this.finish(msg.operationId,failure("RESULT_INVALID","Foreground text arrived out of order"),"failed");return;
+      }
+      const filter=new RemoteSecretFilter(row[column]?JSON.parse(row[column]):undefined);
+      const safe=filter.write(text);
+      const pendingBytes=utf8size(safe);
       const used=Number((this.ctx.storage.sql.exec("SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0) AS n FROM chunks WHERE op_id=?",msg.operationId).one() as Row).n);
       if(used+pendingBytes>LIMITS.operationOutputBytes) {
         this.finish(msg.operationId,failure("OUTPUT_LIMIT","Text history limit exceeded"),"failed");return;
       }
-      const duplicate=this.ctx.storage.sql.exec("SELECT 1 FROM chunks WHERE op_id=? AND stream=? AND idx=?",msg.operationId,msg.payload.stream,msg.payload.chunkIndex).toArray().length>0;
-      if(duplicate)return;
       if(!this.ensureHistoryCapacity(pendingBytes,msg.operationId)){this.finish(msg.operationId,failure("OUTPUT_LIMIT","DO text history budget exhausted"),"failed");return;}
-      this.ctx.storage.sql.exec("INSERT INTO chunks(op_id,stream,idx,content) VALUES(?,?,?,?)",msg.operationId,msg.payload.stream,msg.payload.chunkIndex,msg.payload.text);
+      this.ctx.storage.sql.exec("INSERT INTO chunks(op_id,stream,idx,content) VALUES(?,?,?,?)",msg.operationId,stream,chunkIndex,safe);
+      this.ctx.storage.sql.exec("UPDATE ops SET "+column+"=? WHERE id=?",JSON.stringify(filter.state()),msg.operationId);
       this.setHistorySize(this.historySize()+pendingBytes);return;
     }
     if(msg.type==="operation.result.commit") {
@@ -390,10 +406,33 @@ export class DeviceSession extends DurableObject<Env> {
       if(FG.has(row.tool)&&row.status!=="finalizing") {
         this.finish(msg.operationId,failure("RESULT_INVALID","Missing foreground text begin"),"failed");return;
       }
+      let stdoutBytes=0,stderrBytes=0;
+      if(FG.has(row.tool)){
+        for(const stream of ['stdout','stderr'] as const){
+          const column=stream==='stdout'?'stdout_filter':'stderr_filter';
+          const info=this.ctx.storage.sql.exec(
+            "SELECT MAX(idx) AS idx, COALESCE(SUM(length(CAST(content AS BLOB))),0) AS bytes FROM chunks WHERE op_id=? AND stream=?",
+            msg.operationId,stream,
+          ).one() as Row;
+          const tail=new RemoteSecretFilter(row[column]?JSON.parse(row[column]):undefined).write('',true);
+          const tailBytes=utf8size(tail);
+          if(tailBytes){
+            if(!this.ensureHistoryCapacity(tailBytes,msg.operationId)){
+              this.finish(msg.operationId,failure("OUTPUT_LIMIT","DO text history budget exhausted"),"failed");return;
+            }
+            this.ctx.storage.sql.exec("INSERT INTO chunks(op_id,stream,idx,content) VALUES(?,?,?,?)",
+              msg.operationId,stream,Number(info.idx??-1)+1,tail);
+            this.setHistorySize(this.historySize()+tailBytes);
+          }
+          if(stream==='stdout')stdoutBytes=Number(info.bytes)+tailBytes;
+          else stderrBytes=Number(info.bytes)+tailBytes;
+        }
+        this.ctx.storage.sql.exec("UPDATE ops SET stdout_bytes=?,stderr_bytes=? WHERE id=?",stdoutBytes,stderrBytes,msg.operationId);
+      }
       const data=msg.payload.result;
       // Same head/tail algorithm as local DETAIL and Batch previews.
       // Query only the edges for large results: never load 16 MiB into a DO preview.
-      const totalOutputBytes=Number(row.stdout_bytes??0)+Number(row.stderr_bytes??0);
+      const totalOutputBytes=stdoutBytes+stderrBytes;
       const clipped=totalOutputBytes>LIMITS.resultPreviewBytes;
       let preview;
       if(!clipped){
@@ -407,7 +446,7 @@ export class DeviceSession extends DurableObject<Env> {
       }
       this.finish(msg.operationId,{status:"completed",data,...(FG.has(row.tool)?{
         outputPreview:preview.text,previewTruncated:preview.truncated,outputPreviewMeta:preview,
-        stdoutBytes:Number(row.stdout_bytes??0),stderrBytes:Number(row.stderr_bytes??0),totalOutputBytes,
+        stdoutBytes,stderrBytes,totalOutputBytes,
         historyAvailable:true
       }: {})},"completed");
       this.ackCommit(ws,msg.messageId,msg.operationId);

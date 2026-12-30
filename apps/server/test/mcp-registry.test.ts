@@ -79,6 +79,10 @@ describe('MCP action registry', () => {
     expect(JSON.stringify(page.argsSchema)).not.toContain('deviceId');
     expect(JSON.stringify(page.argsSchema)).not.toContain('"action"');
     expect(getMcpHelp({ tool: 'fs_read' })).toMatchObject({ code: 'UNKNOWN_TOOL' });
+    expect(getMcpHelp({ tool: 'remote_transfer' })).toMatchObject({ code: 'REMOTE_TRANSFER_NOT_CONFIGURED' });
+    expect(getMcpHelp({ tool: 'remote_transfer', action: 'create' }, true)).toMatchObject({
+      authorization: 'deskbeacon:agent', argsSchema: { required: expect.arrayContaining(['filename','sizeBytes']) },
+    });
     expect(getMcpHelp({ action: 'read' })).toMatchObject({ code: 'INVALID_INPUT' });
     expect(getMcpHelp({ tool: 'fs', action: 'archive_extract' })).toMatchObject({ code: 'UNKNOWN_ACTION' });
     expect(getMcpHelp({ tool: 'desktop', action: 'wait', extra: true })).toMatchObject({ code: 'INVALID_INPUT' });

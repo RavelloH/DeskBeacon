@@ -1,4 +1,4 @@
-import {createPreview,previewFromEdges,splitOutputPreview} from '@deskbeacon/protocol';
+import {createPreview,previewFromEdges,splitOutputPreview,redactRemoteSecrets} from '@deskbeacon/protocol';
 import {createHash} from 'node:crypto';
 import {mkdirSync,openSync,writeSync,readSync,closeSync,statSync,existsSync,fsyncSync} from 'node:fs';
 import {join,dirname,resolve,sep} from 'node:path';
@@ -17,7 +17,8 @@ const streamChunkBytes=16*1024;
 export function safeJournalValue(value:unknown,preserveBinary=false):unknown{
  const seen=new WeakSet<object>();
  const convert=(key:string,v:any):any=>{
-  if(key==='env'||(key==='dataBase64'&&!preserveBinary)||sensitive.test(key))return '[redacted]';
+  if(key==='env'||(key==='dataBase64'&&!preserveBinary)||sensitive.test(key)||/^x-amz-/i.test(key))return '[redacted]';
+  if(typeof v==='string')return redactRemoteSecrets(v);
   if(typeof v==='bigint')return String(v);
   if(!v||typeof v!=='object')return v;
   if(seen.has(v))return '[circular]';
