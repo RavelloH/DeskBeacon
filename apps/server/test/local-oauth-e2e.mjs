@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomBytes, createHash } from 'node:crypto';
-import {readFileSync} from 'node:fs';
-import { ClientDaemon } from '../../client/dist/daemon.js';
+import {existsSync, readFileSync} from 'node:fs';
+import { ClientDaemon, configPath, saveConfig } from '../../client/dist/daemon.js';
 import {localSecret,solveCap} from './cap-e2e-helper.mjs';
-const base='http://127.0.0.1:8787';
+const base = process.env.DESKBEACON_E2E_URL ?? 'http://127.0.0.1:8787';
+const baselineDirectory = process.env.DESKBEACON_BASELINE_DIR;
+if (baselineDirectory && (!process.env.DESKBEACON_DATA_DIR || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base))) {
+ throw Error('Baseline requires DESKBEACON_DATA_DIR and a loopback Worker URL');
+}
+if (baselineDirectory && (existsSync(configPath) || existsSync(configPath + '.bak'))) {
+ throw Error('Baseline requires a fresh device data directory');
+}
 const cookies=new Map();
 function takeCookies(r){for(const h of r.headers.getSetCookie()){const part=h.split(';')[0];const p=part.indexOf('=');if(p>0)cookies.set(part.slice(0,p),part.slice(p+1));}}
 async function req(path,opts={}){
@@ -122,13 +129,36 @@ assert.equal(deniedDevice.status,401,'Combined-scope Agent must not become a Dev
 const deniedMcp=await mcp(device.access_token,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'Device token denial',version:'0.1.0'}},99);
 assert.equal(deniedMcp.status,401,'Device token must not become Agent');
 console.log('PASS Agent and Device bearer tokens cannot cross privileges');
-const daemon=new ClientDaemon({url:base,deviceId:device.clientId,clientId:device.clientId,deviceName:'E2E test device',
- accessToken:device.access_token,refreshToken:device.refresh_token});
+const config = {
+ url: base, deviceId: device.clientId, clientId: device.clientId, deviceName: 'E2E test device',
+ accessToken: device.access_token, refreshToken: device.refresh_token,
+ accessTokenExpiresAt: Date.now() + device.expires_in * 1000,
+};
+if (baselineDirectory) {
+ saveConfig({ ...config, desktopMode: 'headless_only', desktopCursor: false });
+}
+const daemon = new ClientDaemon(config);
 try{
  await daemon.connect();
  for(let i=0;i<70&&(await daemon.status()).state!=='connected';i++)await new Promise(r=>setTimeout(r,100));
  console.log('Device connection:',(await daemon.status()).state);
  assert.equal((await daemon.status()).state,'connected');
+ if (baselineDirectory) {
+  const { captureLegacyBaseline } = await import('./legacy-baseline.mjs');
+  await captureLegacyBaseline({
+   request: (...args) => mcp(agent.access_token, ...args),
+   deviceId: device.clientId,
+   directory: baselineDirectory,
+   gui: process.env.DESKBEACON_BASELINE_GUI === '1',
+  });
+ } else {
+  await testExistingWorkflow();
+ }
+} finally {
+ daemon.stop();
+}
+
+async function testExistingWorkflow() {
  await new Promise((resolve,reject)=>{
    const timeout=setTimeout(()=>reject(Error('DO hibernation ping timeout')),2000);
    daemon.ws.once('message',raw=>{clearTimeout(timeout);
@@ -389,4 +419,4 @@ try{
  const unacked=daemon.db.prepare('SELECT COUNT(*) AS n FROM unacked_results').get();
  assert.equal(unacked.n,0,'Committed result must be ACKed and not resent forever');
  console.log('PASS final result ACK clears local replay backlog');
-}finally{daemon.stop();}
+}
