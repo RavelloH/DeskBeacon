@@ -314,9 +314,15 @@ export function unverifiedTextCommit(native:Record<string,any>):Record<string,an
  return {...native,data:{...data,
   disposition:{...disposition,delivery:'delivered_unverified',retry:'unsafe'},
   details:{...(data.details??{}),applicationCommit:'not_verified',
-   verification_scope:'accessibility_value_only'},
+   verification_scope:native.command==='type'?'provider_readback_only':'accessibility_value_only'},
   warning:'Application content was not verified; inspect the document or a screenshot before relying on this edit.'
  }};
+}
+
+function windowsBackgroundType(status:Record<string,any>):boolean{
+ return process.platform==='win32'&&process.arch==='x64'&&
+   status.platform==='windows'&&status.version==='1.4.1'&&
+   status.permissions?.accessibility?.state==='granted'&&status.state_root_privacy?.ok===true;
 }
 
 export async function executeDesktopTool(
@@ -348,6 +354,8 @@ export async function executeDesktopTool(
   }
   const intendedMode=input.interactionMode??'headless';
   if(intendedMode==='headed')enabled(args,'--headed',true);
+  const backgroundType=tool==='desktop_input'&&input.action==='type'&&
+    process.platform==='win32'&&intendedMode==='headless';
   let command:string;
   switch(tool){
     case 'desktop_status':
@@ -380,12 +388,18 @@ export async function executeDesktopTool(
         throw nativeError('DESKTOP_POLICY_DENIED','Double/triple/right click requires interactionMode=headed on supported systems');
       args.push(input.refId);break;
     case 'desktop_input':
-      if(input.action==='type'&&process.platform==='win32'&&intendedMode!=='headed')
-        throw nativeError('DESKTOP_REQUIRES_HEADED','Windows text typing requires headed input');
+      if(backgroundType){
+        if(input.intervalMs!==undefined)
+          throw nativeError('DESKTOP_REQUIRES_HEADED','Paced Windows typing requires headed input');
+        const status=await runNative('status',[],10000,160*1024,signal);
+        if(!windowsBackgroundType(status.data??{}))
+          throw nativeError('DESKTOP_REQUIRES_HEADED','Verified Windows background typing is unavailable for this provider');
+      }
       command=({set_value:'set-value',type:'type',clear:'clear'} as Record<string,string>)[input.action]!;
-      args.push(input.refId);
-      if(input.action!=='clear')args.push(input.text);
       if(input.action==='type')flag(args,'--interval-ms',input.intervalMs);
+      // Treat user text as an operand, even when it starts with a CLI option.
+      args.push('--',input.refId);
+      if(input.action!=='clear')args.push(input.text);
       break;
     case 'desktop_control':{
       command=({scroll_to:'scroll-to',...Object.fromEntries(
@@ -474,7 +488,7 @@ export async function executeDesktopTool(
   let result:Record<string,any>;
   if(tool==='desktop_app'&&input.action==='launch'){
     result=await launchWithPostcondition(input,args,signal);
-  }else if(tool==='desktop_input'&&input.action==='set_value'){
+  }else if((tool==='desktop_input'&&input.action==='set_value')||backgroundType){
     // ValuePattern.SetValue and post_state.value can reflect the accessibility
     // provider's cache without changing the application's document. Never turn
     // a native verification failure into a claimed successful edit.
@@ -495,5 +509,8 @@ export async function executeDesktopTool(
   }
   refOwnership.remember(result,grantId,sessionId);
   return {...result,desktop:{sessionId,engine:'agent-desktop',policy:desktopPolicy(),
+    ...(tool==='desktop_status'&&process.platform==='win32'?{capabilities:{
+      backgroundType:policy.mode!=='observe_only'&&windowsBackgroundType(result.data??{}),
+    }}:{}),
     ...(process.platform==='win32'?{cursorOverlay:'deferred'}:{})}};
 }

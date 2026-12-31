@@ -7,7 +7,7 @@ export const operationDescriptions: Record<ToolName, string> = {
   desktop_find: "Search accessible UI elements by role/name/text/value and return qualified refs; narrow searches before modifying the UI.",
   desktop_get: "Read live property or accessibility state for a snapshot-qualified element ref. Unknown is not the same as false.",
   desktop_click: "Invoke a qualified accessibility ref with a Click/Invoke action; editable text surfaces may not support semantic click, even in headed mode. For such surfaces, obtain bounds and use desktop_control pointer with args.action=click with headed permission. Never bypass ref ownership or desktop policy.",
-  desktop_input: "Set, type or clear text on a snapshot-qualified control. set_value changes accessibility state, not necessarily application content: delivery is unverified until independently checked (e.g. screenshot or document read). For Windows rich editors, use headed type/press when appropriate. Do not send passwords unnecessarily.",
+  desktop_input: "Set, type or clear text on a snapshot-qualified control. On Windows, desktop status reports whether the installed provider can try background typing on supported controls. Paced typing requires headed permission. Confirm the application content after an unverified delivery, and do not retry blindly.",
   desktop_wait: "Wait for an element, window, text, menu, event or notification; returns once matched or on deadline. Does not alter the UI.",
   desktop_control: "Set accessible element state, select, focus, or scroll using snapshot refs; prefer check/uncheck over toggle.",
   desktop_press: "Send a keyboard shortcut to a chosen app or window. Requires explicit headed mode and device permission.",
