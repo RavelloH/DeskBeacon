@@ -1,14 +1,15 @@
 import { createHash,randomUUID } from 'node:crypto';
 import { mkdir,mkdtemp,readFile,realpath,rm,stat,unlink } from 'node:fs/promises';
 import { isAbsolute,join,relative } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { ForegroundPool } from '../foreground-pool.js';
 import { ensurePrivateWindowsDirectory } from '../desktop/native-environment.js';
 import { desktopPolicy } from '../desktop/policy.js';
-import { browserError,browserInteractiveSession,browserInterrupt,browserPath,BrowserProvider,probeProvider } from './provider.js';
-import { boundedText,jsonResult,section,tabsFromProvider,type ProviderTab } from './format.js';
+import { browserError,browserInteractiveSession,browserInterrupt,browserPath,browserProfileRunning,BrowserProvider,probeProvider } from './provider.js';
+import { boundedText,browserTabLimit,jsonResult,section,tabsFromProvider,type ProviderTab } from './format.js';
 
 type Input=Record<string,any>;
-type Tab=ProviderTab&{id:string;owned:boolean;marked:boolean};
+type Tab=ProviderTab&{id:string;owned:boolean;marked:boolean;scriptClosable:boolean};
 type Session={
  id:string;grantId:string;mode:'headless'|'headed'|'attached';channel:string;directory:string;
  profile:'ephemeral'|'persistent'|'existing';lease?:string;provider?:BrowserProvider;busy:ForegroundPool;
@@ -26,11 +27,20 @@ function sessionView(s:Session){
 function tabView(row:Tab){
  return {tabId:row.id,title:boundedText(row.title.replace(/[\u0000-\u001f]/g,' '),512).text,
   url:webTab(row.url)?boundedText(row.url,1024).text:null,
-  current:row.current,canClose:row.owned};
+  current:row.current,canClose:row.owned&&row.scriptClosable};
 }
 function webTab(url:string){return url==='about:blank'||/^https?:\/\//i.test(url);}
+function samePage(a:ProviderTab,b:ProviderTab){return a.url===b.url&&a.title===b.title;}
 function sameTab(a:ProviderTab,b:ProviderTab){
- return a.index===b.index&&a.url===b.url&&a.title===b.title;
+ return a.index===b.index&&samePage(a,b);
+}
+function checkPolicy(mode:Session['mode'],mutates:boolean){
+ const {mode:policy}=desktopPolicy();
+ if((mutates&&policy==='observe_only')||(mode!=='headless'&&policy!=='headed_allowed'))
+  throw browserError('BROWSER_POLICY_DENIED','The selected browser operation is disabled by the device policy');
+}
+function tabResultUnknown(){
+ return browserError('BROWSER_TAB_RESULT_UNVERIFIED','The browser tabs may have changed. Refresh the tab list before attempting another change.',true);
 }
 
 export class BrowserAdapter {
@@ -38,11 +48,13 @@ export class BrowserAdapter {
  private root?:string;
 
  async execute(tool:string,input:Input,grantId:string,operationId:string,cancel:AbortSignal){
-  const timeout=AbortSignal.timeout(input.timeoutMs??(input.action==='attach'?140000:20000));
+  const defaultTimeout=input.action==='attach'?140000:
+   tool==='browser_wait'&&input.condition==='delay'?Math.max(20000,input.milliseconds+5000):20000;
+  const timeout=AbortSignal.timeout(input.timeoutMs??defaultTimeout);
   const signal=AbortSignal.any([cancel,timeout]);
   if(signal.aborted)throw browserInterrupt(signal);
-  const policy=desktopPolicy();
   if(tool==='browser_status'){
+   const policy=desktopPolicy();
    const probe=probeProvider();
    const channels=['msedge','chrome'].filter(channel=>probe.available&&browserPath(channel));
    const interactiveSession=channels.length>0&&await browserInteractiveSession(signal);
@@ -55,25 +67,21 @@ export class BrowserAdapter {
   if(tool==='browser_session'){
    if(input.action==='list')return {sessions:[...this.sessions.values()].filter(s=>s.grantId===grantId&&!s.closing).map(sessionView)};
    if(input.action==='launch'||input.action==='attach'){
-    if(policy.mode==='observe_only'||(input.action==='attach'||input.mode==='headed')&&policy.mode!=='headed_allowed')
-      throw browserError('BROWSER_POLICY_DENIED','The selected browser mode is disabled by the device policy');
+    checkPolicy(input.action==='attach'?'attached':input.mode,true);
     return this.start(input,grantId,signal);
    }
   }
   const session=this.sessions.get(input.sessionId);
   if(!session||session.closing||session.grantId!==grantId)throw browserError('BROWSER_SESSION_NOT_FOUND','Browser session is unavailable to this Agent');
   if(!session.provider)throw browserError('BROWSER_APPROVAL_REQUIRED','The browser connection has not completed');
-  if(tool!=='browser_session'&&session.mode!=='headless'&&policy.mode!=='headed_allowed')
-   throw browserError('BROWSER_POLICY_DENIED','The selected browser mode is disabled by the device policy');
   const mutation=pageMutations.has(tool)||(tool==='browser_tabs'&&input.action!=='list');
-  if(mutation&&policy.mode==='observe_only')
-   throw browserError('BROWSER_POLICY_DENIED','The device is configured for observation only');
   const cancelPending=()=>session.busy.cancelPending(operationId);
   signal.addEventListener('abort',cancelPending,{once:true});
   try{
    return await session.busy.run(operationId,async()=>{
     if(signal.aborted)throw browserInterrupt(signal);
     if(session.closing)throw browserError('BROWSER_SESSION_NOT_FOUND','Browser session has closed');
+    if(tool!=='browser_session')checkPolicy(session.mode,mutation);
     if(session.idle)clearTimeout(session.idle);
     try{
      return await this.executeInSession(session,tool,input,signal);
@@ -113,6 +121,7 @@ export class BrowserAdapter {
   try{
    const args=['--browser',input.channel,'--output-dir',directory,'--no-webmcp',
     '--timeout-action','8000','--timeout-navigation','15000'];
+   let profileRoot:string|undefined;
    if(attached){
     args.push('--extension','--background','--profile-dir-name',input.profileDirectory,
      '--session-name','DeskBeacon '+id.slice(0,8),'--cdp-timeout',String(input.timeoutMs??135000));
@@ -120,7 +129,8 @@ export class BrowserAdapter {
     if(localProfileRoot){
      if(!isAbsolute(localProfileRoot))throw browserError('BROWSER_PROFILE_INVALID','The local browser profile root must be absolute');
      const endpoint=new URL('extension://'+input.channel+'/'+input.profileDirectory);
-     endpoint.searchParams.set('userDataDir',await realpath(localProfileRoot));
+     profileRoot=await realpath(localProfileRoot);
+     endpoint.searchParams.set('userDataDir',profileRoot);
      args.push('--cdp-endpoint',endpoint.href);
     }
    }else{
@@ -133,9 +143,14 @@ export class BrowserAdapter {
      args.push('--user-data-dir',saved);
     }else args.push('--isolated');
    }
+   if(attached&&!await browserProfileRunning(input.channel,profileRoot,signal))
+    throw browserError('BROWSER_PROFILE_NOT_RUNNING','Open the selected browser profile on this device before attaching');
+   checkPolicy(s.mode,true);
    s.provider=await BrowserProvider.start(probe.cli,args,directory,signal,()=>{
     if(s.provider)void this.close(s).catch(()=>{});
    });
+   if(attached&&!await browserProfileRunning(input.channel,profileRoot,signal))
+    throw browserError('BROWSER_PROFILE_NOT_RUNNING','The selected browser profile closed before attachment');
    await this.refresh(s,signal);
    if(attached&&!s.tabs.some(tab=>/^https?:\/\//i.test(tab.url)))
     throw browserError('BROWSER_APPROVAL_REQUIRED','Approve an existing HTTP(S) tab in the Playwright extension');
@@ -171,41 +186,153 @@ export class BrowserAdapter {
   await Promise.all(selected.map(s=>this.close(s)));
  }
 
- private async refresh(s:Session,signal:AbortSignal,updated?:{id:string;index:number},created?:ProviderTab){
-  const rows=tabsFromProvider(await s.provider!.call('browser_tabs',{action:'list'},signal));
+ private async refresh(s:Session,signal:AbortSignal,updated?:{id:string;index:number}){
+  const result=await s.provider!.call('browser_tabs',{action:'list'},signal);
+  const rows=tabsFromProvider(result);
+  const modal=Boolean(section(result,/^Modal state$/));
+  const previous=s.tabs.length===1?s.tabs[0]:undefined;
+  // Playwright cannot read the page title while the active document has a modal.
+  const blocked=s.mode!=='attached'&&modal&&rows.length===1&&previous?.marked&&
+   rows[0]!.current&&rows[0]!.title===''&&rows[0]!.url===previous.url?previous:undefined;
   const sameOtherTabs=updated&&rows.length===s.tabs.length&&rows.every(row=>
    row.index===updated.index||sameTab(s.tabs[row.index]!,row));
   s.tabs=rows.map(row=>{
-   const old=s.tabs.find(t=>sameTab(t,row)||(sameOtherTabs&&updated?.id===t.id&&updated.index===row.index));
-   return {...row,id:old?.id??randomUUID(),marked:Boolean(old?.marked&&sameTab(old,row)),
-    owned:s.mode!=='attached'||old?.owned===true||Boolean(created&&sameTab(created,row))};
+   const page=blocked?{...row,title:blocked.title}:row;
+   const old=blocked??s.tabs.find(t=>sameTab(t,page)||(sameOtherTabs&&updated?.id===t.id&&updated.index===row.index));
+   const marked=Boolean(old?.marked&&sameTab(old,page));
+   return {...page,id:old?.id??randomUUID(),marked,scriptClosable:marked&&old?.scriptClosable===true,
+    owned:s.mode!=='attached'||marked&&old?.owned===true};
   });
+  const current=s.tabs.find(tab=>tab.current);
+  if(modal&&current?.marked)s.dialogTab=current.id;
+  else delete s.dialogTab;
   return s.tabs;
  }
 
- private async select(s:Session,id:string,signal:AbortSignal){
+ private async select(s:Session,id:string,signal:AbortSignal,closing=false){
   const tabs=await this.refresh(s,signal);
   const tab=tabs.find(t=>t.id===id);
   if(!tab||tabs.filter(t=>t.title===tab.title&&t.url===tab.url).length!==1)
    throw browserError('BROWSER_TAB_STALE','The tab changed. Refresh the session tab list.');
+  if(closing&&(!tab.owned||!tab.marked))
+   throw browserError('BROWSER_TAB_FORBIDDEN','Close only a browser tab whose ownership can be verified');
   if(!webTab(tab.url))throw browserError('BROWSER_URL_FORBIDDEN','Page actions require an HTTP(S) tab');
   if(!tab.current){
+   checkPolicy(s.mode,false);
    const current=tabsFromProvider(await s.provider!.call('browser_tabs',{action:'select',index:tab.index},signal))
      .find(row=>row.current);
    if(!current||!sameTab(tab,current))throw browserError('BROWSER_TAB_STALE','The selected tab changed during selection');
   }
+  await this.markDocument(s,tab,signal);
+  return tab;
+ }
+
+ private async markDocument(s:Session,tab:Tab,signal:AbortSignal,proof?:{windowName:string}|{seedTitle:string}){
   const key=JSON.stringify('DeskBeacon:'+s.id);
   const value=JSON.stringify(tab.id);
+  const url=JSON.stringify(tab.url);
+  const verify=proof?(('windowName' in proof)?'if(name!=='+JSON.stringify(proof.windowName)+')return null;name="";':
+   'if(document.title!=='+JSON.stringify(proof.seedTitle)+')return null;'):'';
+  const clearTitle=proof&&'seedTitle' in proof?'document.title="";':'';
   const assign=tab.marked?'':'if (!Object.prototype.hasOwnProperty.call(globalThis,k)) Object.defineProperty(globalThis,k,{value:'+value+'});';
-  const check=await s.provider!.call('browser_evaluate',{function:'() => {const k=Symbol.for('+key+');'+assign+
-   'return globalThis[k]==='+value+';}'},signal);
-  if(jsonResult(check)!==true){
+  const check=await s.provider!.call('browser_evaluate',{function:'() => {if(location.href!=='+url+')return null;'+verify+
+   'const k=Symbol.for('+key+');'+assign+'if(globalThis[k]!=='+value+')return null;'+clearTitle+'return history.length===1;}'},signal);
+  const closable=jsonResult(check);
+  if(typeof closable!=='boolean'){
    s.tabs=s.tabs.filter(row=>row.id!==tab.id);
    s.refs.clear();
    throw browserError('BROWSER_TAB_STALE','The tab document changed. Refresh the session tab list.');
   }
   tab.marked=true;
-  return tab;
+  tab.scriptClosable=closable;
+  if(clearTitle)tab.title='';
+ }
+
+ private async closeTab(s:Session,tabId:string,signal:AbortSignal){
+  const tab=await this.select(s,tabId,signal,s.mode==='attached');
+  checkPolicy(s.mode,true);
+  const expected=s.tabs.filter(row=>row.id!==tab.id);
+  const key=JSON.stringify('DeskBeacon:'+s.id), value=JSON.stringify(tab.id);
+  // Verify ownership inside the exact document that schedules the close. The provider's
+  // current tab and numeric indexes can change as other tabs are opened or closed.
+  const result=await s.provider!.call('browser_evaluate',{function:'() => {const k=Symbol.for('+key+');'
+   +'if(globalThis[k]!=='+value+')return false;if(history.length!==1)return "history";'
+   +'setTimeout(()=>{if(globalThis[k]==='+value+')window.close();},0);return true;}'},signal,true);
+  const scheduled=jsonResult(result);
+  if(scheduled===false)throw browserError('BROWSER_TAB_STALE','The tab changed before it could be closed');
+  if(scheduled==='history')throw browserError('BROWSER_TAB_CLOSE_UNAVAILABLE','Close this tab on the device or end its independent browser session');
+  if(scheduled!==true)throw tabResultUnknown();
+  try{
+   const deadline=Date.now()+2000;
+   do{
+    await sleep(150,undefined,{signal});
+    const tabs=await this.refresh(s,signal);
+    if(expected.length===0&&tabs.length===1&&tabs[0]!.url==='about:blank'&&tab.url!=='about:blank')return tabs;
+    if(tabs.length===expected.length&&expected.every((row,index)=>samePage(row,tabs[index]!)))return tabs;
+   }while(Date.now()<deadline);
+   throw tabResultUnknown();
+  }catch{throw tabResultUnknown();}
+ }
+
+ private async newTab(s:Session,input:Input,signal:AbortSignal){
+  const before=await this.refresh(s,signal);
+  if(before.length>=browserTabLimit)throw browserError('BROWSER_TAB_LIMIT','Close an owned tab before creating another');
+  checkPolicy(s.mode,true);
+  s.refs.clear();
+  // The provider navigates the Page returned by newTab, so the seed cannot be written
+  // into a different current tab. This fixed bootstrap contains no Agent input and
+  // creates a distinguishable blank document without adding a back-history entry.
+  const seedTitle='DeskBeacon-'+randomUUID();
+  const bootstrap='javascript:'+JSON.stringify('<!doctype html><title>'+seedTitle+'</title>');
+  try{await s.provider!.call('browser_tabs',{action:'new',url:bootstrap},signal,true);}catch(error){
+   // Chromium may report the javascript-URL navigation as aborted after installing
+   // its document. In that case the independent seed check below decides the result.
+   if((error as {code?:string}).code!=='BROWSER_ACTION_FAILED')throw error;
+  }
+  try{
+   const deadline=Date.now()+2500;
+   do{
+    const tabs=await this.refresh(s,signal);
+    const created=tabs[before.length];
+    if(!created?.current||created.url!=='about:blank'||tabs.length!==before.length+1||
+     !before.every((row,index)=>sameTab(row,tabs[index]!)))throw tabResultUnknown();
+    if(created.title===seedTitle){
+     await this.markDocument(s,created,signal,{seedTitle});
+     if(!input.url){created.owned=true;return tabs;}
+     return await this.navigateNewTab(s,created,input.url,signal);
+    }
+    if(created.title!=='')throw tabResultUnknown();
+    await sleep(125,undefined,{signal});
+   }while(Date.now()<deadline);
+   throw tabResultUnknown();
+  }catch{throw tabResultUnknown();}
+ }
+
+ private async navigateNewTab(s:Session,tab:Tab,url:string,signal:AbortSignal){
+  checkPolicy(s.mode,true);
+  const key=JSON.stringify('DeskBeacon:'+s.id),value=JSON.stringify(tab.id),destination=JSON.stringify(url);
+  const proof='DeskBeacon:'+randomUUID();
+  // Replacing the initial blank document keeps the new tab browser-script closable.
+  // The transient name verifies the same browsing context across that document change.
+  const result=await s.provider!.call('browser_evaluate',{function:'() => {const k=Symbol.for('+key+');'
+   +'if(globalThis[k]!=='+value+'||location.href!=="about:blank"||name!=="")return false;'
+   +'setTimeout(()=>{if(globalThis[k]==='+value+'&&location.href==="about:blank"&&name===""){'
+   +'name='+JSON.stringify(proof)+';location.replace('+destination+');}},0);return true;}'},signal,true);
+  if(jsonResult(result)!==true)throw tabResultUnknown();
+  const deadline=Date.now()+15000;
+  do{
+   await sleep(150,undefined,{signal});
+   const tabs=await this.refresh(s,signal);
+   const current=tabs.find(row=>row.current&&row.index===tab.index);
+   if(!current)throw tabResultUnknown();
+   if(/^https?:\/\//i.test(current.url)){
+    if(tabs.filter(row=>samePage(row,current)).length!==1)throw tabResultUnknown();
+    await this.markDocument(s,current,signal,{windowName:proof});
+    current.owned=true;
+    return tabs;
+   }
+  }while(Date.now()<deadline);
+  throw tabResultUnknown();
  }
 
  private async takeSnapshot(s:Session,tab:Tab,input:Input,signal:AbortSignal){
@@ -238,31 +365,29 @@ export class BrowserAdapter {
    return {sessionId:s.id,state:input.action==='detach'?'detached':'closed'};
   }
   if(tool==='browser_dialog'){
+   if(s.mode!=='headless')throw browserError('BROWSER_DIALOG_TARGET_UNVERIFIED','Handle dialogs in the visible browser on this device');
+   const tabs=await this.refresh(s,signal);
+   if(tabs.length!==1||tabs[0]!.id!==input.tabId)
+    throw browserError('BROWSER_DIALOG_TARGET_UNVERIFIED','Dialog handling requires a single matching tab in an isolated browser');
    if(s.dialogTab!==input.tabId)throw browserError('BROWSER_DIALOG_NOT_FOUND','There is no recorded dialog for this tab');
+   checkPolicy(s.mode,true);
    await provider.call('browser_handle_dialog',{accept:input.accept,
     ...(input.promptText!==undefined&&{promptText:input.promptText})},signal,true);
    delete s.dialogTab;
    return {tabId:input.tabId,disposition:{delivery:'delivered_unverified',retry:'unsafe'}};
   }
-  if(s.dialogTab)throw browserError('BROWSER_DIALOG_PENDING','Respond to the pending page dialog before continuing');
+  if(tool==='browser_tabs'&&input.action==='list')return {tabs:(await this.refresh(s,signal)).map(tabView)};
+  if(s.dialogTab){
+   await this.refresh(s,signal);
+   if(s.dialogTab)throw browserError('BROWSER_DIALOG_PENDING','Handle the pending browser dialog before continuing');
+  }
   if(tool==='browser_tabs'){
-   if(input.action==='list')return {tabs:(await this.refresh(s,signal)).map(tabView)};
-   if(input.action==='new'){
-    const before=await this.refresh(s,signal);
-    const result=await provider.call('browser_tabs',{action:'new',...(input.url&&{url:input.url})},signal,true);
-    const after=tabsFromProvider(result);
-    const added=after[before.length];
-    const created=added?.current&&after.length===before.length+1&&before.every((row,index)=>sameTab(row,after[index]!))?
-      added:undefined;
-    s.refs.clear();
-    return {tabs:(await this.refresh(s,signal,undefined,created)).map(tabView)};
-   }
-   const tab=await this.select(s,input.tabId,signal);
+   if(input.action==='new')return {tabs:(await this.newTab(s,input,signal)).map(tabView)};
    if(input.action==='close'){
-    if(!tab.owned)throw browserError('BROWSER_TAB_FORBIDDEN','The tab was offered by the user and cannot be closed');
-    await provider.call('browser_tabs',{action:'close',index:tab.index},signal,true);
-    s.tabs=s.tabs.filter(row=>row.id!==tab.id);
+    s.refs.clear();
+    return {tabs:(await this.closeTab(s,input.tabId,signal)).map(tabView)};
    }
+   await this.select(s,input.tabId,signal);
    s.refs.clear();
    return {tabs:(await this.refresh(s,signal)).map(tabView)};
   }
@@ -323,6 +448,7 @@ export class BrowserAdapter {
     default: throw browserError('UNSUPPORTED_TOOL','The browser interaction is unsupported');
    }
   }else throw browserError('UNSUPPORTED_TOOL','The browser tool is unsupported');
+  checkPolicy(s.mode,true);
   s.refs.clear();
   const result=await provider.call(command,args,signal,true);
   const dialogPending=Boolean(section(result,/^Modal state$/));

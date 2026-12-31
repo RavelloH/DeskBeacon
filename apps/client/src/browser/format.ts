@@ -2,6 +2,7 @@ import type { CallToolResult } from '@modelcontextprotocol/client';
 import { browserError } from './provider.js';
 
 export type ProviderTab={index:number;current:boolean;title:string;url:string};
+export const browserTabLimit=32;
 export function section(result:CallToolResult,title:RegExp):string{
  const text=result.content.filter(block=>block.type==='text').map(block=>block.text).join('\n');
  const parts=text.replaceAll('\r\n','\n').split(/^### /m).slice(1);
@@ -20,7 +21,7 @@ export function tabsFromProvider(result:CallToolResult):ProviderTab[]{
     throw browserError('BROWSER_RESULT_INVALID','Playwright did not return the expected live tab list');
   return {index,current:Boolean(match[2]),title:match[3]!,url:match[4]!};
  });
- if(rows.length===0||rows.length>32||rows.filter(row=>row.current).length!==1)
+ if(rows.length===0||rows.length>browserTabLimit||rows.filter(row=>row.current).length!==1)
   throw browserError('BROWSER_RESULT_INVALID','Could not establish the current tab in the Playwright session');
  return rows;
 }

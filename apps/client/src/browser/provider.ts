@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Client,CallToolResult } from '@modelcontextprotocol/client';
@@ -52,14 +52,40 @@ export function browserPath(channel:string):string|undefined{
 export async function browserInteractiveSession(signal:AbortSignal):Promise<boolean>{
  if(process.platform!=='win32')return false;
  if(interactiveWindowsSession!==undefined)return interactiveWindowsSession;
- const shell=join(process.env.SystemRoot??'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
  try{
-  const {stdout}=await execute(shell,['-NoProfile','-NonInteractive','-Command','(Get-Process -Id '+process.pid+').SessionId'],
-    {timeout:3500,signal,windowsHide:true,maxBuffer:1024});
-  const id=stdout.trim();
+  const id=await windowsQuery('(Get-Process -Id '+process.pid+').SessionId',signal);
   if(/^\d+$/.test(id))interactiveWindowsSession=Number(id)>0;
  }catch{if(signal.aborted)throw browserInterrupt(signal);}
  return interactiveWindowsSession===true;
+}
+
+async function windowsQuery(command:string,signal:AbortSignal){
+ const shell=join(process.env.SystemRoot??'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+ const {stdout}=await execute(shell,['-NoProfile','-NonInteractive','-Command',command],
+  {timeout:7500,signal,windowsHide:true,maxBuffer:128*1024});
+ return stdout.trim();
+}
+
+export async function browserProfileRunning(channel:string,profileRoot:string|undefined,signal:AbortSignal){
+ const executable=channel==='msedge'?'msedge.exe':'chrome.exe';
+ const defaultRoot=process.env.LOCALAPPDATA?join(process.env.LOCALAPPDATA,
+  ...(channel==='msedge'?['Microsoft','Edge']:['Google','Chrome']),'User Data'):undefined;
+ const targetRoot=profileRoot??defaultRoot;
+ try{
+  const stdout=await windowsQuery('$session=(Get-Process -Id '+process.pid+').SessionId;'+
+   'ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter "Name=\''+executable+
+   '\' AND SessionId=$session" | Select-Object -ExpandProperty CommandLine)',signal);
+  const processes=JSON.parse(stdout) as unknown[];
+  return processes.some(command=>{
+   if(typeof command!=='string'||/\s"?--type(?:=|\s)/i.test(command))return false;
+   const dataDirectory=/(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir(?:=|\s+)(?:"([^"]+)"|([^\s"]+)))/i.exec(command);
+   const path=dataDirectory?.[1]??dataDirectory?.[2]??dataDirectory?.[3];
+   return path?Boolean(targetRoot&&relative(targetRoot,path)===''):profileRoot===undefined;
+  });
+ }catch{
+  if(signal.aborted)throw browserInterrupt(signal);
+  throw browserError('BROWSER_PROFILE_UNAVAILABLE','Could not verify that the selected browser profile is already running');
+ }
 }
 
 export class BrowserProvider {
@@ -103,7 +129,9 @@ export class BrowserProvider {
   let result:CallToolResult;
   try{result=await this.client.callTool({name,arguments:args},{signal,timeout:150000});}
   catch{
-    await this.close();
+    try{await this.close();}catch{
+      throw browserError('BROWSER_CLEANUP_FAILED','Could not verify cleanup after the Playwright connection closed',mutates);
+    }
     if(signal.aborted)throw browserInterrupt(signal,mutates);
     throw browserError('BROWSER_PROVIDER_DISCONNECTED','The Playwright connection closed during the call',mutates);
   }

@@ -309,7 +309,8 @@ export class DeviceSession extends DurableObject<Env> {
       return failure("BROWSER_VERSION_REQUIRED","The connected Device Runtime does not advertise browser-v1",body.operationId);
     const opId=body.operationId;
     const fallback=body.name==='batch'?LIMITS.maxForegroundTimeoutMs:isFg?LIMITS.defaultForegroundTimeoutMs:
-      browser&&body.input.action==='attach'?145_000:30_000;
+      browser&&body.input.action==='attach'?145_000:
+      body.name==='browser_wait'&&body.input.condition==='delay'?Math.max(30_000,Number(body.input.milliseconds)+5_000):30_000;
     const timeout=Math.min(LIMITS.maxForegroundTimeoutMs,Math.max(1000,Number(body.input.timeoutMs??((body.input.command as Record<string,unknown>|undefined)?.timeoutMs)??fallback)));
     const totalWaitMs=timeout+(canCancel?LIMITS.localQueueWaitMs:0);
     // The device must also accept a delivery postponed by the bounded outage allowance.
