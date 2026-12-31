@@ -11,7 +11,8 @@ const readTools=new Set(['device_list','device_info','workspace_info','fs_list',
  'fs_read','fs_read_many','fs_find','fs_grep','background_list','background_get',
  'background_output','operation_get','operation_output','transfer_download','transfer_status',
  'net_ports','net_probe','system_snapshot','system_processes','screen_capture',
- 'desktop_status','desktop_list','desktop_snapshot','desktop_find','desktop_get','desktop_wait']);
+ 'desktop_status','desktop_list','desktop_snapshot','desktop_find','desktop_get','desktop_wait',
+ 'browser_status','browser_snapshot','browser_find','browser_read','browser_wait','browser_screenshot']);
 export function isReadOnlyTool(tool:string,request?:string|null):boolean{
  if(readTools.has(tool))return true;
  if(tool==='fs_archive'){const input=parse(request);return input.action==='list';}
@@ -117,6 +118,18 @@ const templates:Record<ToolName,Template>={
  desktop_app:{label:'应用管理',action:i=>clean(i.action)+' · '+clean(i.app),result:r=>part(clean(r.data?.disposition?.delivery??'已执行'))},
  desktop_window:{label:'窗口管理',action:i=>clean(i.action)+' · '+clean(i.app??i.windowId),result:r=>part(clean(r.data?.disposition?.delivery??'已执行'))},
  desktop_session:{label:'桌面会话',action:i=>clean(i.action)+' · 会话管理',result:r=>part(clean(r.data?.session_id??'已完成'))},
+ browser_status:{label:'浏览器能力',action:()=> '检查浏览器可用性',result:r=>part(r.available===false?'不可用':'已检查')},
+ browser_session:{label:'浏览器会话',action:i=>clean(i.action),result:operationResult},
+ browser_tabs:{label:'浏览器标签页',action:i=>clean(i.action),result:r=>part(qty(r.tabs?.length,'个标签页'))},
+ browser_navigate:{label:'网页导航',action:i=>clean(i.action),result:operationResult},
+ browser_snapshot:{label:'网页快照',action:()=> '读取当前页面',result:()=>part('已读取')},
+ browser_find:{label:'网页查找',action:()=> '按文字查找',result:r=>part(qty(r.matches?.length,'个匹配'))},
+ browser_read:{label:'网页读取',action:()=> '读取页面控件',result:()=>part('已读取')},
+ browser_interact:{label:'网页交互',action:i=>clean(i.action),result:r=>part(clean(r.disposition?.delivery??'已执行'))},
+ browser_evaluate:{label:'网页脚本',action:()=> '执行页面脚本',result:r=>part(clean(r.disposition?.delivery??'已执行'))},
+ browser_wait:{label:'网页等待',action:i=>clean(i.condition),result:()=>part('条件已满足')},
+ browser_dialog:{label:'网页对话框',action:()=> '响应网页对话框',result:operationResult},
+ browser_screenshot:{label:'网页截图',action:()=> '截取当前标签页',result:r=>part(bytes(r.sizeBytes))},
 
  device_list:{label:'设备列表',action:()=> '已授权设备',result:r=>part(qty(r.devices?.length,'台设备')+(Array.isArray(r.devices)?' · '+r.devices.filter((d:Fields)=>d.state==='online').length+' 在线':''))},
  device_info:{label:'设备信息',action:i=>clean(i.deviceId,60),result:r=>part(clean(r.platform??r.os??r.deviceName??'已获取设备信息'))},

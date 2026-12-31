@@ -56,12 +56,24 @@ describe('MCP action registry', () => {
     expect(names).toEqual(['help', ...Object.keys(domains)]);
     expect(new Set(names).size).toBe(names.length);
     expect(tools.find(tool => tool.name === 'fs')?.annotations?.readOnlyHint).toBe(true);
-    for (const name of ['fs_mutate', 'desktop_control', 'task', 'transfer', 'http', 'batch', 'network']) {
+    for (const name of ['fs_mutate', 'desktop_control', 'task', 'transfer', 'http', 'batch', 'network','browser']) {
       expect(tools.find(tool => tool.name === name)?.annotations?.readOnlyHint).toBe(false);
     }
     expect(tools.find(tool => tool.name === 'desktop')?.inputSchema.properties?.action).toMatchObject({
       enum: expect.arrayContaining(['wait', 'screenshot', 'session_list', 'session_info']),
     });
+  });
+
+  it('does not accept provider commands, local paths or a remote-supplied attach token',()=>{
+    expect(resolveMcpCall('browser_run_code_unsafe',{deviceId})).toMatchObject({code:'UNKNOWN_TOOL'});
+    expect(resolveMcpCall('browser',{deviceId,action:'attach',args:{token:'synthetic'}})).toMatchObject({code:'INVALID_INPUT'});
+    expect(resolveMcpCall('browser',{deviceId,action:'navigate',args:{
+      action:'goto',sessionId:'session',tabId:'tab',url:'file:///local.txt',
+    }})).toMatchObject({code:'INVALID_INPUT'});
+    expect(resolveMcpCall('batch',batch('browser','status',{}))).toMatchObject({code:'INVALID_INPUT'});
+    expect(getMcpHelp({tool:'browser',action:'attach'})).toMatchObject({argsSchema:{
+      properties:{profileDirectory:expect.any(Object)},additionalProperties:false,
+    }});
   });
 
   it('offers three help levels and presents canonical constraints without envelope fields in args', () => {

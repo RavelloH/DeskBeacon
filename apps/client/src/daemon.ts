@@ -25,6 +25,7 @@ import {logEvent} from './diagnostics.js';
 import {codeVersion} from './version.js';
 import {normalizeDesktopMode,normalizeDesktopCursor} from './desktop/defaults.js';
 import {isDesktopObservation} from './desktop/policy.js';
+import type {BrowserAdapter} from './browser/adapter.js';
 
 
 
@@ -33,6 +34,9 @@ const sha=(value:string)=>createHash('sha256').update(value).digest('hex');
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
 function isDesktopForeground(tool:string,input:Record<string,any>):boolean{
   return tool.startsWith('desktop_')||(tool==='screen_capture'&&(input.target==='app'||input.target==='window'));
+}
+function isPrivateUi(tool:string):boolean{
+  return tool.startsWith('desktop_')||tool.startsWith('browser_')||tool==='screen_capture';
 }
 function safeActorName(value:unknown):string|null{
   if(typeof value!=='string')return null;
@@ -61,6 +65,7 @@ export class ClientDaemon extends EventEmitter {
   private desktopOperations=new Map<string,{controller:AbortController;tool:string;start:number;grantId:string;finished:Promise<void>}>();
   private revokedDesktopGrants=new Map<string,number>();
   private desktopAdapterUsed=false;
+  private browser?:BrowserAdapter;
   private desktopDisconnectExpired=false;
   private disconnectTimer:NodeJS.Timeout|undefined;
   private keepaliveTimer:NodeJS.Timeout|undefined;
@@ -385,7 +390,7 @@ export class ClientDaemon extends EventEmitter {
       if(code===4003){
         this.desktopDisconnectExpired=true;
         this.cancelDesktopOperations();
-        this.clearDesktopSessionsAfterDisconnect();
+        this.clearInteractiveSessionsAfterDisconnect();
       }
       if(this.disconnectTimer)clearTimeout(this.disconnectTimer);
       this.disconnectTimer=setTimeout(()=>{
@@ -393,7 +398,7 @@ export class ClientDaemon extends EventEmitter {
         this.recordConnection('disconnect_grace_expired','foreground cancellation');
         this.desktopDisconnectExpired=true;
         this.cancelDesktopOperations();
-        if(code!==4003)this.clearDesktopSessionsAfterDisconnect();
+        if(code!==4003)this.clearInteractiveSessionsAfterDisconnect();
         for(const task of this.supervisor.active().filter(x=>x.kind==='foreground')){
           void this.supervisor.stop(task.id).catch(e=>logEvent('execution','foreground.stop_failed','error',{operationId:task.id,error:e}));
         }
@@ -417,9 +422,12 @@ export class ClientDaemon extends EventEmitter {
     const {disposeDesktopSessions}=await import('./desktop/adapter.js');
     await disposeDesktopSessions();
   }
-  private clearDesktopSessionsAfterDisconnect(){
+  private async disposeInteractiveRuntime(){
+    await Promise.all([this.disposeDesktopRuntime(),this.browser?.dispose()]);
+  }
+  private clearInteractiveSessionsAfterDisconnect(){
     const pending=[...this.desktopOperations.values()].map(operation=>operation.finished);
-    void Promise.all(pending).then(()=>this.disposeDesktopRuntime()).catch(error=>{
+    void Promise.all(pending).then(()=>this.disposeInteractiveRuntime()).catch(error=>{
       logEvent('execution','desktop.dispose_failed','warn',{error});
     });
   }
@@ -448,6 +456,7 @@ export class ClientDaemon extends EventEmitter {
       const {disposeDesktopGrant}=await import('./desktop/adapter.js');
       await disposeDesktopGrant(grantId);
     }
+    await this.browser?.dispose(grantId);
   }
   async stopTask(operationId:string){
     const desktop=this.cancelDesktopOperations(operationId);
@@ -467,7 +476,7 @@ export class ClientDaemon extends EventEmitter {
     if(this.handshakeTimer)clearTimeout(this.handshakeTimer);
     if(this.reconnectTimer)clearTimeout(this.reconnectTimer);
     this.cancelDesktopOperations();
-    void this.disposeDesktopRuntime();
+    void this.disposeInteractiveRuntime().catch(error=>logEvent('execution','interactive.dispose_failed','warn',{error}));
     this.ws?.close();this.journal.closeAll();this.db.close();
   }
   async shutdown(){
@@ -488,7 +497,7 @@ export class ClientDaemon extends EventEmitter {
     while((this.supervisor.active().length||this.desktopOperations.size)&&Date.now()<deadline){
       await new Promise(resolve=>setTimeout(resolve,75));
     }
-    await this.disposeDesktopRuntime();
+    await this.disposeInteractiveRuntime().catch(error=>logEvent('execution','interactive.dispose_failed','warn',{error}));
     // Background close listeners must finish SQLite updates before DB shutdown.
     this.journal.closeAll();this.db.close();
   }
@@ -508,7 +517,7 @@ export class ClientDaemon extends EventEmitter {
     if(receipt?.result){try{return JSON.parse(receipt.result);}catch{}}
     const row=this.db.prepare('SELECT record_path,tool FROM activity WHERE id=?').get(id) as
       {record_path:string|null;tool:string}|undefined;
-    if(!row?.record_path||row.tool.startsWith('desktop_')||row.tool==='screen_capture')return null;
+    if(!row?.record_path||isPrivateUi(row.tool))return null;
     try{return this.journal.getResult(row.record_path)?.result??null;}catch{return null;}
   }
   private async replayPending(){
@@ -557,7 +566,7 @@ export class ClientDaemon extends EventEmitter {
       if(this.handshakeTimer){clearTimeout(this.handshakeTimer);this.handshakeTimer=undefined;}
       if(this.disconnectTimer){clearTimeout(this.disconnectTimer);this.disconnectTimer=undefined;}
       this.send({type:'device.hello',payload:{deviceName:this.config.deviceName,platform:platform(),clientVersion:codeVersion(),protocolVersion:PROTOCOL_VERSION}});
-      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline']}});
+      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1']}});
       if(this.ws?.readyState===WebSocket.OPEN){
         this.heartbeatSentAt=performance.now();
         this.heartbeatAwaiting=true;
@@ -626,7 +635,7 @@ export class ClientDaemon extends EventEmitter {
     const pathHint=input.path??input.sourcePath??input.targetPath;
     const cwd=String(input.command?.cwd??input.cwd??
       (fileAction&&typeof pathHint==='string'?dirname(pathHint):pathHint)??process.cwd());
-    const queued=tool==='exec_foreground'||isDesktopForeground(tool,input);
+    const queued=tool==='exec_foreground'||isDesktopForeground(tool,input)||tool.startsWith('browser_');
     this.db.prepare('INSERT OR REPLACE INTO activity(id,grant_id,actor_name,tool,description,status,time,cwd,request_json,record_path,record_state,outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(opId,m.grantId,actorName,tool,description,queued?'queued':'running',started,redactRemoteSecrets(cwd),null,journalPath,'ready','running');
     this.activityRevision++;
@@ -643,7 +652,7 @@ export class ClientDaemon extends EventEmitter {
       const result=await this.execute(tool,input,opId,m.grantId);
       this.journal.finish(opId,result,'completed',{background:tool==='exec_background'});
       this.supervisor.record(opId,'completed',result);
-      if(tool.startsWith('desktop_')||tool==='screen_capture'){
+      if(isPrivateUi(tool)){
         this.volatileResults.set(opId,result);
         while(this.volatileResults.size>64)this.volatileResults.delete(this.volatileResults.keys().next().value!);
       }
@@ -695,16 +704,24 @@ export class ClientDaemon extends EventEmitter {
     }
   }
   private async execute(tool:string,input:Record<string,any>,operationId:string,grantId:string):Promise<any>{
-    if(isDesktopForeground(tool,input)){
+    const browser=tool.startsWith('browser_');
+    if(browser||isDesktopForeground(tool,input)){
       if((this.revokedDesktopGrants.get(grantId)??0)>Date.now())
         throw Error('FORBIDDEN: Agent grant revoked');
       if(this.stopped||this.desktopDisconnectExpired||this.supervisor.isCancelled(operationId))
-        throw Error('DESKTOP_CANCELLED: Operation cancelled before delivery');
+        throw Error((browser?'BROWSER_CANCELLED':'DESKTOP_CANCELLED')+': Operation cancelled before delivery');
       const controller=new AbortController();
       let finish!:()=>void;
       const finished=new Promise<void>(resolve=>{finish=resolve;});
       this.desktopOperations.set(operationId,{controller,tool,start:Date.now(),grantId,finished});
       try{return await this.supervisor.foregroundPool.run(operationId,async()=>{
+        if(browser){
+          if(!this.browser){
+            const {BrowserAdapter}=await import('./browser/adapter.js');
+            this.browser??=new BrowserAdapter();
+          }
+          return this.browser.execute(tool,input,grantId,operationId,controller.signal);
+        }
         // Reject unsupported hosts before any import of the native Desktop Adapter.
         const {assertDesktopPlatform}=await import('./desktop/platform.js');
         assertDesktopPlatform();
@@ -720,7 +737,7 @@ export class ClientDaemon extends EventEmitter {
         this.activityRevision++;this.emit('change');
         try{this.send({type:'operation.started',operationId,payload:{startedAt:now()}});}
         catch{this.recordConnection('operation_ack_deferred','started '+operationId);}
-      },LIMITS.localQueueWaitMs,!isDesktopObservation(tool,input));}
+      },LIMITS.localQueueWaitMs,!browser&&!isDesktopObservation(tool,input));}
       finally{this.desktopOperations.delete(operationId);finish();}
     }
     if(tool==='batch'){

@@ -8,7 +8,7 @@ import { REMOTE_DESCRIPTION, remoteHelp, remoteTool } from './remote-transfer-co
 
 type Domain = keyof typeof domains;
 const domainNames = Object.keys(domains) as Domain[];
-const legacyNames = new Set<string>(TOOL_NAMES);
+const legacyNames = new Set<string>(TOOL_NAMES.filter(name=>!name.startsWith('browser_')));
 const batchNames = new Set<string>(BATCH_TOOL_NAMES);
 const deviceId = z.string().trim().min(1).max(128);
 const actionName = z.string().min(1).max(64);
@@ -152,6 +152,8 @@ function describeArgs(definition: Action) {
   if (operation === 'batch') return z.toJSONSchema(batchArgs, { io: 'input' });
   const source = operation === 'fs_archive'
     ? toolInputSchemas.fs_archive.options.find(schema => schema.shape.action.value === fixedAction)!
+    : operation === 'browser_session'&&fixedAction
+      ? toolInputSchemas.browser_session.options.find(schema=>schema.shape.action.value===fixedAction)!
     : toolInputSchemas[operation];
   const json = z.toJSONSchema(source, { io: 'input' });
   const exclude = (key: string) => key === 'deviceId' || (key === 'action' && fixedAction);
@@ -177,6 +179,7 @@ function availability(tool: Domain, action: string, deviceRequired: boolean): st
   if (tool === 'desktop' || tool === 'desktop_control') {
     return 'Requires a desktop-capable device and interactive OS session. Input depends on the platform and the device policy.';
   }
+  if(tool==='browser')return 'Requires a supported Device Runtime. Call browser status for installed modes and approval requirements.';
   return deviceRequired ? 'Requires device support for this operation. OS capabilities may vary.' : 'Runs on the server.';
 }
 
@@ -225,7 +228,7 @@ export function getMcpHelp(input: unknown, withRemote = false): Args {
     availability: availability(tool, action, deviceRequired),
     argsSchema: describeArgs(definition),
     example: { action, ...(deviceRequired && { deviceId: 'device-id' }), args: definition.example },
-    result: definition.operation === 'screen_capture' ? 'One MCP image and structured capture metadata.' :
+    result: definition.operation === 'screen_capture'||definition.operation==='browser_screenshot' ? 'One MCP image and structured capture metadata.' :
       'The operation returns structured data or an error. Honor cursors and truncation when present.',
     recovery: deviceRequired
       ? 'On DEVICE_OFFLINE check device.list. On INVALID_INPUT use this schema. Check operation history or observed state before retrying a side effect.'

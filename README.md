@@ -164,6 +164,17 @@ deskbeacon config desktop-cursor false
 
 `observe_only` 只允许观察界面。`headless_only` 允许语义控件操作。`headed_allowed` 额外允许 Agent 显式请求真实键鼠输入。调用 `desktop_control` 的 `app` 动作时，在 `args` 中提供 `action: "launch"`，可用 `launchArgs` 传入文档路径。`launchState` 分别报告进程启动、窗口出现和前台焦点。Ref 绑定到当前 Agent 授权和会话。多 Agent Cursor Overlay 默认在实际桌面调用时按需显示，可通过本机设置关闭。截图和无障碍快照可能包含敏感内容，请仅将设备授权给可信的 Agent。
 
+## 浏览器控制
+
+Agent 默认可通过 `browser` 操作已授权的设备。设备需要支持 Browser V1 的 Windows x64 DeskBeacon，以及已安装的 Edge 或 Chrome。运行 `deskbeacon doctor` 检查本机依赖。Agent 可用 `browser` 的 `status` 查询设备支持的浏览器模式，用 `help` 查询每个动作的参数。
+
+- **使用独立浏览器**。调用 `launch`，可指定 `mode: "headless"` 或 `mode: "headed"`。默认使用临时资料。设置 `profile: "persistent"` 会为当前 Agent 授权保留专用资料，关闭浏览器再用相同渠道和资料模式启动时会复用登录态。
+- **连接正在使用的浏览器资料**。在目标资料中安装 [Playwright 官方扩展](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)，打开要共享的网站，再调用 `attach`。`channel` 可选 `msedge` 或 `chrome`，`profileDirectory` 默认是 `Default`。在扩展授权页选中要共享的标签或标签组，再点 **Allow**。一个连接可连续操作获批标签和 Agent 在其中新开的标签。重新附加时需要重新批准。共享资料沿用其中的账号状态，只应将它交给可信 Agent。
+
+`headed` 和 `attach` 需要设备端策略为 `headed_allowed`，并且 DeskBeacon 正在 Windows 交互会话中运行。每次页面操作都使用当前授权下的 `sessionId` 和 `tabId`。用 `snapshot` 获取当前页面的元素引用，然后用 `interact` 操作。导航、切换标签或页面变化后，先刷新快照再使用引用。
+
+使用 `detach` 断开扩展连接并保留原有浏览器标签，使用 `close` 关闭独立浏览器。设备端可用原有活动界面停止在途操作。若调用超时或中断，先确认页面状态，再决定是否重试已经提交的操作。
+
 ## 更新与排查
 
 ```bash

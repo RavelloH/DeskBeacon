@@ -10,12 +10,15 @@ import {
 } from '../src/index.js';
 
 describe('protocol schemas', () => {
-  it('registers core tools and the initial Desktop MCP tools', () => {
-    expect(Object.keys(toolInputSchemas)).toHaveLength(50);
+  it('registers core, Desktop and Browser MCP operations', () => {
+    expect(Object.keys(toolInputSchemas)).toHaveLength(62);
     for(const name of ['desktop_status','desktop_list','desktop_snapshot','desktop_find',
       'desktop_get','desktop_click','desktop_input','desktop_wait',
       'desktop_control','desktop_press','desktop_pointer','desktop_app','desktop_window','desktop_session'])
       expect(toolInputSchemas).toHaveProperty(name);
+    for (const action of ['status','session','tabs','navigate','snapshot','find','read',
+      'interact','evaluate','wait','dialog','screenshot'])
+      expect(toolInputSchemas).toHaveProperty(`browser_${action}`);
   });
 
   it('round-trips a versioned operation dispatch message', () => {

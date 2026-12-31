@@ -50,6 +50,12 @@ function desktopJournalSummary(value:unknown,kind:'input'|'result'):Record<strin
   contentRedacted:true
  };
 }
+function browserJournalSummary(value:unknown,kind:'input'|'result'):Record<string,unknown>{
+ const v=value&&typeof value==='object'?value as Record<string,unknown>:{};
+ const fields=kind==='input'?['deviceId','sessionId','tabId','action','mode','condition','timeoutMs']:
+   ['code','state','sessionId','tabId','disposition','mimeType','width','height','sizeBytes'];
+ return {...Object.fromEntries(fields.filter(key=>v[key]!==undefined).map(key=>[key,v[key]])),contentRedacted:true};
+}
 export function recordRelativePath(operationId:string,at=Date.now()):string{
  const d=new Date(at),p=(n:number)=>String(n).padStart(2,'0');
  const hash=createHash('sha256').update(operationId).digest('hex');
@@ -74,7 +80,8 @@ export class RecordJournal{
   const record:OpenRecord={fd,path,relativePath:relative,operationId:id,tool,bytes:0,stdoutBytes:0,stderrBytes:0,finished:false,processExited:false,isBackground:options.isBackground??false};
   this.open.set(id,record);
   try{
-   const prepared=safeSized(tool.startsWith('desktop_')?desktopJournalSummary(input,'input'):
+   const prepared=safeSized(tool.startsWith('browser_')?browserJournalSummary(input,'input'):
+     tool.startsWith('desktop_')?desktopJournalSummary(input,'input'):
      tool==='screen_capture'?{target:(input as any)?.target??'screen',monitor:(input as any)?.monitor??null,contentRedacted:true}:input,maxInputBytes);
    this.append(id,{type:'start',operationId:id,tool,parentOperationId:options.parentOperationId??null,input:prepared.value,
     ...(prepared.limited?{inputTruncated:true}:{}),time:at},true);
@@ -109,7 +116,8 @@ export class RecordJournal{
   if(r.finished)throw Error('RECORD_ALREADY_FINISHED');
   const payload:Record<string,unknown>=result&&typeof result==='object'?{...(result as Record<string,unknown>)}:{value:result};
   delete payload.stdout;delete payload.stderr;
-  const safe=safeSized(r.tool.startsWith('desktop_')?desktopJournalSummary(payload,'result'):
+  const safe=safeSized(r.tool.startsWith('browser_')?browserJournalSummary(payload,'result'):
+   r.tool.startsWith('desktop_')?desktopJournalSummary(payload,'result'):
     r.tool==='screen_capture'?{mimeType:payload.mimeType,width:payload.width,height:payload.height,
       sizeBytes:payload.sizeBytes,target:payload.target,contentRedacted:true}:payload,maxResultBytes,true);
   if(safe.limited)throw Error('RECORD_RESULT_LIMIT');

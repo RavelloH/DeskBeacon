@@ -19,11 +19,11 @@ async function existingDirectory(path: string): Promise<boolean> {
   return true;
 }
 
-async function initializeWindowsState(signal: AbortSignal): Promise<string> {
+export async function ensurePrivateWindowsDirectory(name: string, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
   await mkdir(dataDir, { recursive: true });
   const directory = await realpath(dataDir);
-  const target = join(directory, 'desktop-native');
+  const target = join(directory, name);
   if (await existingDirectory(target)) return target;
 
   const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
@@ -33,7 +33,7 @@ async function initializeWindowsState(signal: AbortSignal): Promise<string> {
   if (!sid) throw new Error('Windows runtime identity was unavailable');
 
   // Install a private DACL on newly-created state before the native driver writes any data.
-  const staging = await mkdtemp(join(directory, 'desktop-native-'));
+  const staging = await mkdtemp(join(directory, name + '-'));
   try {
     if (!await existingDirectory(staging)) throw new Error('Windows desktop state staging directory was unavailable');
     await run(join(system32, 'icacls.exe'), [staging, '/inheritance:r', '/grant:r',
@@ -54,6 +54,6 @@ async function initializeWindowsState(signal: AbortSignal): Promise<string> {
 
 export async function desktopProviderEnvironment(signal: AbortSignal): Promise<NodeJS.ProcessEnv> {
   if (process.platform !== 'win32' || process.env.AGENT_DESKTOP_HOME !== undefined) return process.env;
-  windowsState ??= await initializeWindowsState(signal);
+  windowsState ??= await ensurePrivateWindowsDirectory('desktop-native', signal);
   return { ...process.env, AGENT_DESKTOP_HOME: windowsState };
 }

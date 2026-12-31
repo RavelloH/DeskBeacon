@@ -90,7 +90,7 @@ function mcpResult(result: Record<string, unknown>, operation?: ToolName): CallT
   const content: ContentBlock[] = [];
   let structuredContent = result;
   const data = result.data;
-  if (!isError && operation === 'screen_capture' && data && typeof data === 'object' && 'base64' in data) {
+  if (!isError && (operation === 'screen_capture'||operation==='browser_screenshot') && data && typeof data === 'object' && 'base64' in data) {
     const { base64, mimeType, ...metadata } = data as { base64: string; mimeType: string };
     content.push({ type: 'image', data: base64, mimeType });
     content.push({ type: 'text', text: JSON.stringify({ mimeType, ...metadata }) });
@@ -132,9 +132,9 @@ export function makeMcpServer(env: Env, grantId: string, actorName?: string, oau
     }
     const call = resolveMcpCall(params.name, input);
     if ('isError' in call) return mcpResult(call);
-    const desktop=call.operation.startsWith('desktop_')||call.operation==='screen_capture';
-    const oauthGrantId=desktop&&lookupOAuthGrant?await lookupOAuthGrant():undefined;
-    if(desktop&&lookupOAuthGrant&&!oauthGrantId)return mcpResult(secureError('FORBIDDEN','Agent grant is no longer available'));
+    const interactive=call.operation.startsWith('browser_')||call.operation.startsWith('desktop_')||call.operation==='screen_capture';
+    const oauthGrantId=interactive&&lookupOAuthGrant?await lookupOAuthGrant():undefined;
+    if(interactive&&lookupOAuthGrant&&!oauthGrantId)return mcpResult(secureError('FORBIDDEN','Agent grant is no longer available'));
     const result = await dispatchTool(env, call.operation, call.input, grantId, actorName, oauth, oauthGrantId);
     return mcpResult(result, call.operation);
   });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { LIMITS } from './constants.js';
 import { batchInputSchema } from './batch.js';
 import { desktopToolInputSchemas } from './desktop.js';
+import { browserToolInputSchemas } from './browser.js';
 
 const DeviceId = z.string().trim().min(1).max(128);
 const WorkspaceId = z.string().trim().min(1).max(128);
@@ -41,6 +42,7 @@ const CursorPage = {
 
 export const toolInputSchemas = {
   ...desktopToolInputSchemas,
+  ...browserToolInputSchemas,
   device_list: z.object({ includeRevoked: z.boolean().default(false), ...CursorPage }).strict(),
   device_info: z.object({ ...CommonDevice }).strict(),
   workspace_open: z.object({ ...CommonDevice, path: Path, shellProfile: z.string().max(128).optional(), workspaceId: WorkspaceId.optional() }).strict(),

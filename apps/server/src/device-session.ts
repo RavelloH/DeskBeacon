@@ -28,7 +28,7 @@ export class DeviceSession extends DurableObject<Env> {
   // Foreground admission and scheduling are owned by the device runtime.
   // These exist only while a synchronous MCP request is alive. No polling or alarms.
   private socketWaiters=new Set<(socket:WebSocket)=>void>();
-  private pendingDispatches=new Map<string,{send:(socket:WebSocket)=>void;attempts:number}>();
+  private pendingDispatches=new Map<string,{send:(socket:WebSocket)=>void;attempts:number;browser:boolean}>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -61,6 +61,15 @@ export class DeviceSession extends DurableObject<Env> {
   private epoch(): number {
     return Number((this.ctx.storage.sql.exec("SELECT value FROM state WHERE key='epoch'").toArray()[0] as Row | undefined)?.value ?? 0);
   }
+  private replayDispatches(socket:WebSocket,browser:boolean){
+    for(const [id,pending] of this.pendingDispatches){
+      if(pending.browser!==browser)continue;
+      if(this.lookup(id)?.status!=="dispatched"){this.pendingDispatches.delete(id);continue;}
+      if(pending.attempts>=3)continue;
+      pending.attempts++;
+      try{pending.send(socket);}catch{/* Wait for another connection or the RPC deadline. */}
+    }
+  }
   private grantRevoked(grantId:string,oauthGrantId?:string):boolean {
     return this.ctx.storage.sql.exec(
       "SELECT 1 FROM desktop_revocations WHERE oauth_grant_id=COALESCE(?,(SELECT oauth_grant_id FROM desktop_grant_links WHERE grant_id=?)) AND expires>?",
@@ -86,7 +95,7 @@ export class DeviceSession extends DurableObject<Env> {
       }
     }
     const pending=this.ctx.storage.sql.exec(
-      "SELECT id FROM ops WHERE grant_id IN (SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?) AND status IN ('dispatched','accepted','running') AND (tool GLOB 'desktop_*' OR tool='screen_capture')",oauthGrantId
+      "SELECT id FROM ops WHERE grant_id IN (SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?) AND status IN ('dispatched','accepted','running') AND (tool GLOB 'desktop_*' OR tool GLOB 'browser_*' OR tool='screen_capture')",oauthGrantId
     ).toArray() as Row[];
     for(const {id} of pending){
       this.pendingDispatches.delete(id);
@@ -104,15 +113,21 @@ export class DeviceSession extends DurableObject<Env> {
     await this.scheduleRetention();
     return json({revoked:true});
   }
-  /** Suspend a live RPC while disconnected; wake only on a real connection event or timeout. */
-  private async waitForSocket(maxWaitMs:number):Promise<WebSocket|null>{
+  /** Suspend a live RPC while the device connects or advertises capabilities. */
+  private async waitForSocket(maxWaitMs:number,requireCapabilities=false):Promise<WebSocket|null>{
+    const advertised=(socket:WebSocket)=>!requireCapabilities||
+      typeof (socket.deserializeAttachment() as {browser?:boolean}|null)?.browser==='boolean';
     const existing=this.currentSocket();
-    if(existing||maxWaitMs<=0)return existing;
+    if(existing&&advertised(existing))return existing;
+    if(maxWaitMs<=0)return null;
     // Bound outstanding requests held during an outage, including non-foreground tools.
     if(this.socketWaiters.size>=32)return null;
     return await new Promise<WebSocket|null>(resolve=>{
       let timer:ReturnType<typeof setTimeout>;
-      const ready=(socket:WebSocket)=>{clearTimeout(timer);this.socketWaiters.delete(ready);resolve(socket);};
+      const ready=(socket:WebSocket)=>{
+        if(!advertised(socket))return;
+        clearTimeout(timer);this.socketWaiters.delete(ready);resolve(socket);
+      };
       timer=setTimeout(()=>{this.socketWaiters.delete(ready);resolve(null);},maxWaitMs);
       this.socketWaiters.add(ready);
       // Check again to close the race with a reconnect between the first read and registration.
@@ -202,12 +217,7 @@ export class DeviceSession extends DurableObject<Env> {
         this.notifyDesktopRevocation(server,String(row.grant_id),Number(row.expires));
       // Reconnection itself is the only retry trigger; no background polling or Alarm.
       for(const notify of [...this.socketWaiters])notify(server);
-      for(const [id,pending] of this.pendingDispatches){
-        if(this.lookup(id)?.status!=="dispatched"){this.pendingDispatches.delete(id);continue;}
-        if(pending.attempts>=3)continue;
-        pending.attempts++;
-        try{pending.send(server);}catch{/* Wait for another connection or the RPC deadline. */}
-      }
+      this.replayDispatches(server,false);
       return new Response(null, {status:101,webSocket:client});
     }
     if(pathname==="/rpc") {
@@ -267,7 +277,8 @@ export class DeviceSession extends DurableObject<Env> {
 
   private async dispatch(body:Rpc):Promise<Record<string,unknown>> {
     const isFg=FG.has(body.name);
-    const canCancel=isFg||body.name==='batch'||body.name.startsWith('desktop_')||
+    const browser=body.name.startsWith('browser_');
+    const canCancel=isFg||browser||body.name==='batch'||body.name.startsWith('desktop_')||
       (body.name==='screen_capture'&&['app','window'].includes(String(body.input.target)));
     const input=body.input;
     const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([body.name,input])));
@@ -290,16 +301,21 @@ export class DeviceSession extends DurableObject<Env> {
     }
     if(!this.currentSocket()&&!await this.waitForSocket(LIMITS.shortDisconnectGraceMs))
       return failure("DEVICE_OFFLINE","Device did not reconnect within the 60s dispatch window; command was not sent",body.operationId);
+    if(browser)await this.waitForSocket(3000,true);
     if(this.grantRevoked(body.grantId,body.oauthGrantId))return failure("FORBIDDEN","Agent grant revoked",body.operationId);
+    const socket=this.currentSocket();
+    if(!socket)return failure("DEVICE_OFFLINE","Device disconnected",body.operationId);
+    if(browser&&!(socket.deserializeAttachment() as {browser?:boolean}|null)?.browser)
+      return failure("BROWSER_VERSION_REQUIRED","The connected Device Runtime does not advertise browser-v1",body.operationId);
     const opId=body.operationId;
-    const timeout=Math.min(LIMITS.maxForegroundTimeoutMs,Math.max(1000,Number(body.input.timeoutMs??((body.input.command as Record<string,unknown>|undefined)?.timeoutMs)??(body.name==='batch'?LIMITS.maxForegroundTimeoutMs:isFg?LIMITS.defaultForegroundTimeoutMs:30_000))));
+    const fallback=body.name==='batch'?LIMITS.maxForegroundTimeoutMs:isFg?LIMITS.defaultForegroundTimeoutMs:
+      browser&&body.input.action==='attach'?145_000:30_000;
+    const timeout=Math.min(LIMITS.maxForegroundTimeoutMs,Math.max(1000,Number(body.input.timeoutMs??((body.input.command as Record<string,unknown>|undefined)?.timeoutMs)??fallback)));
     const totalWaitMs=timeout+(canCancel?LIMITS.localQueueWaitMs:0);
     // The device must also accept a delivery postponed by the bounded outage allowance.
     const expires=Date.now()+totalWaitMs+LIMITS.shortDisconnectGraceMs+10_000;
     this.ctx.storage.sql.exec("INSERT INTO ops(id,grant_id,tool,status,created,expires,idem,request_hash) VALUES(?,?,?,?,?,?,?,?)",
       opId,body.grantId,body.name,"dispatched",Date.now(),Date.now()+LIMITS.operationTtlMs,existingKey,requestHash);
-    const socket=this.currentSocket();
-    if(!socket) {this.saveStatus(opId,"unknown");return failure("DEVICE_OFFLINE","Device disconnected",opId);}
     const epoch=(socket.deserializeAttachment() as {epoch?:number}|null)?.epoch??this.epoch();
     const response=new Promise<Record<string,unknown>>(resolve=>{
       const deadline=Date.now()+totalWaitMs+5_000;
@@ -336,7 +352,7 @@ export class DeviceSession extends DurableObject<Env> {
     };
     // Bound total delivery attempts (initial + up to two reconnects).
     // Until a reconnect or result, no timer runs and no Alarm is scheduled.
-    const pending={send:sendDispatch,attempts:1};
+    const pending={send:sendDispatch,attempts:1,browser};
     this.pendingDispatches.set(opId,pending);
     try{sendDispatch(socket);}catch{/* Only a connection event may trigger another attempt. */}
     try{return await response;}finally{this.pendingDispatches.delete(opId);}
@@ -346,7 +362,7 @@ export class DeviceSession extends DurableObject<Env> {
     this.pendingDispatches.delete(id);
     const row=this.lookup(id);
     if(!row||row.status==="cancelled") return;
-    if((row.tool.startsWith("desktop_")||row.tool==="screen_capture")&&this.grantRevoked(row.grant_id)){
+    if((row.tool.startsWith("desktop_")||row.tool.startsWith("browser_")||row.tool==="screen_capture")&&this.grantRevoked(row.grant_id)){
       result=failure("FORBIDDEN","Agent grant revoked; inspect any effects before taking further action",id,
         result.partialResult??{disposition:{delivery:"delivered_unverified",retry:"unsafe"}});
       status="cancelled";
@@ -389,7 +405,7 @@ export class DeviceSession extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws:WebSocket, raw:string|ArrayBuffer) {
-    const attachment=ws.deserializeAttachment() as {epoch:number;deviceId?:string}|null;
+    const attachment=ws.deserializeAttachment() as {epoch:number;deviceId?:string;browser?:boolean}|null;
     if(!attachment || attachment.epoch!==this.epoch()) {ws.close(4001,"stale device connection");return;}
     // File bytes are NEVER persisted; unsupported binary data must not be echoed into text tables.
     if(typeof raw!=="string") return;
@@ -399,6 +415,20 @@ export class DeviceSession extends DurableObject<Env> {
     if(msg.connectionEpoch!==attachment.epoch) return;
     if(msg.deviceId!==attachment.deviceId){ws.close(1008,"device ID mismatch");return;}
     if(msg.type==="device.hello") return;
+    if(msg.type==='device.capabilities'){
+      const browser=msg.payload.capabilities.includes('browser-v1');
+      ws.serializeAttachment({...attachment,browser});
+      for(const notify of [...this.socketWaiters])notify(ws);
+      if(browser&&attachment.browser===undefined)this.replayDispatches(ws,true);
+      if(!browser){
+        for(const [id,pending] of this.pendingDispatches){
+          if(pending.browser)this.finish(id,failure('BROWSER_VERSION_REQUIRED',
+            'The device reconnected without browser-v1. Verify any effects before retrying.',id,
+            {disposition:{delivery:'delivered_unverified',retry:'unsafe'}}),'failed');
+        }
+      }
+      return;
+    }
     if(msg.type==="device.rename"){
       const name=msg.payload.name.trim();
       const key="device:"+attachment.deviceId;

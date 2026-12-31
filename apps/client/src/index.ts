@@ -308,6 +308,12 @@ async function main(){
     console.log('Proxy auto',String(c.proxyAuto===true),'Manual',redactProxy(c.proxyUrl??''));
     console.log('Proxy route',p.source,redactProxy(p.proxy));}
    const status=await currentRuntime();console.log('Runtime',status?.state??'stopped');
+   const {browserPath,probeProvider}=await import('./browser/provider.js');
+   const browser=probeProvider();
+   if(browser.available){
+     const channels=['msedge','chrome'].filter(channel=>browserPath(channel));
+     console.log('Browser',browser.version,channels.length?channels.join(', '):'BROWSER_NOT_INSTALLED');
+   }else console.log('Browser',browser.code);
    return;
  }
  if(action==='service'&&args[0]==='logs'){

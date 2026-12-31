@@ -20,8 +20,9 @@ describe('Server static contract',()=>{
   expect(wrangler.d1_databases).toBeUndefined();
   expect(wrangler.r2_buckets).toBeUndefined();
  });
- it('defines core and initial Desktop MCP tools',()=>{
-  expect(TOOL_NAMES).toHaveLength(50);
+ it('preserves core and Desktop operations and defines Browser operations',()=>{
+  expect(TOOL_NAMES.filter(name=>!name.startsWith('browser_'))).toHaveLength(50);
+  expect(TOOL_NAMES.filter(name=>name.startsWith('browser_'))).toHaveLength(12);
   expect(TOOL_NAMES).toContain('batch');
   expect(TOOL_NAMES).toContain('fs_archive');
   expect(TOOL_NAMES).toContain('fs_read_many');

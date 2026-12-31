@@ -51,8 +51,10 @@
     "ws": "^8.22.0"
   },
   "optionalDependencies": {
-    "agent-desktop": "1.4.1",
     "@deskbeacon/win32-arm64": "workspace:*",
-    "@deskbeacon/win32-x64": "workspace:*"
+    "@deskbeacon/win32-x64": "workspace:*",
+    "@modelcontextprotocol/client": "2.3.1",
+    "@playwright/mcp": "0.0.88",
+    "agent-desktop": "1.4.1"
   }
 }
