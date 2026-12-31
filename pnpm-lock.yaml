@@ -107,8 +107,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/win32-x64
       agent-desktop:
-        specifier: 1.0.2
-        version: 1.0.2
+        specifier: 1.4.1
+        version: 1.4.1
 
   apps/server:
     dependencies:
@@ -1191,8 +1191,8 @@ packages:
     resolution: {integrity: sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA==}
     engines: {node: '>= 20'}
 
-  agent-desktop@1.0.2:
-    resolution: {integrity: sha512-k2Qi3f0y1U60YaJOw1dob3EO55P/DuH4HK3WKdI9sMZLjVxpGZAzuG50rIWuIqS0JIVy07g+0pp9Of2JDjTX0w==}
+  agent-desktop@1.4.1:
+    resolution: {integrity: sha512-LgqsrBxJlaSb7cFoBL1O5zKJLeCCUJ9h7geFGKCAAAlSKINBwvHy41aZGlTLJiKB2D9igg1T3PbbKt/TPa7Yaw==}
     engines: {node: '>=18'}
     cpu: [arm64, x64]
     os: [darwin, win32, linux]
@@ -3157,7 +3157,7 @@ snapshots:
 
   agent-base@9.0.0: {}
 
-  agent-desktop@1.0.2:
+  agent-desktop@1.4.1:
     optional: true
 
   ajv-formats@3.0.1(ajv@8.20.0):

@@ -1,6 +1,7 @@
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {desktopExecutable} from './executable.js';
+import {desktopProviderEnvironment} from './native-environment.js';
 import {desktopPolicy,requireDesktopPermission} from './policy.js';
 import {DesktopRefOwnership} from './ref-ownership.js';
 
@@ -59,11 +60,25 @@ function nativeError(code:string,message:string,partialResult?:unknown):Error{
 
 /** Invoke the package's exact native binary, without shell interpretation or command interpolation. */
 export async function runNative(command:string,args:string[],timeoutMs=15000,maxBytes=160*1024,signal?:AbortSignal):Promise<Record<string,any>>{
-  if(signal?.aborted)throw nativeError('DESKTOP_CANCELLED','Operation cancelled before delivery',{disposition:{delivery:'not_delivered',retry:'safe'}});
+  const start=performance.now();
+  const deadline=AbortSignal.timeout(timeoutMs);
+  const setupSignal=signal?AbortSignal.any([signal,deadline]):deadline;
+  const notDelivered={disposition:{delivery:'not_delivered',retry:'safe'}};
+  const checkSetup=()=>{
+    if(signal?.aborted)throw nativeError('DESKTOP_CANCELLED','Operation cancelled before delivery',notDelivered);
+    if(deadline.aborted||performance.now()-start>=timeoutMs)throw nativeError('DESKTOP_TIMEOUT','Desktop deadline expired before delivery',notDelivered);
+  };
+  checkSetup();
   const executable=await desktopExecutable();
-  if(signal?.aborted)throw nativeError('DESKTOP_CANCELLED','Operation cancelled before delivery',{disposition:{delivery:'not_delivered',retry:'safe'}});
+  let env:NodeJS.ProcessEnv;
+  try{env=await desktopProviderEnvironment(setupSignal);}
+  catch{
+    checkSetup();
+    throw nativeError('DESKTOP_STATE_UNAVAILABLE','The private desktop state directory could not be initialized',notDelivered);
+  }
+  checkSetup();
   return new Promise((resolve,reject)=>{
-    const child=spawn(executable,[command,...args],{windowsHide:true,stdio:['ignore','pipe','pipe'],signal});
+    const child=spawn(executable,[command,...args],{windowsHide:true,stdio:['ignore','pipe','pipe'],signal,env});
     let stdout='',stderr='',bytes=0,settled=false,timedOut=false;
     const finish=(error?:Error,result?:Record<string,any>)=>{
       if(settled)return;settled=true;clearTimeout(timer);
@@ -71,7 +86,7 @@ export async function runNative(command:string,args:string[],timeoutMs=15000,max
     };
     const timer=setTimeout(()=>{
       timedOut=true;child.kill();
-    },timeoutMs);
+    },Math.max(1,timeoutMs-(performance.now()-start)));
     child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
     const accumulate=(target:'stdout'|'stderr',chunk:string)=>{
       bytes+=Buffer.byteLength(chunk);
@@ -331,8 +346,9 @@ export async function executeDesktopTool(
   if(input.sessionId && ownedSessions.get(input.sessionId)!==grantId)
     throw nativeError('DESKTOP_SESSION_FORBIDDEN','Session is not owned by the current Agent');
   const policy=desktopPolicy();
-  if(!policy.cursor&&sharedCursorSession)await stopSharedCursor();
-  const visualId=policy.cursor&&tool!=='desktop_status'&&tool!=='desktop_session'&&!input.sessionId
+  const cursorEnabled=policy.cursor&&process.platform!=='win32';
+  if(!cursorEnabled&&sharedCursorSession)await stopSharedCursor();
+  const visualId=cursorEnabled&&tool!=='desktop_status'&&tool!=='desktop_session'&&!input.sessionId
     ?await sharedCursor():null;
   const sessionId=input.sessionId??visualId??namespace(grantId);
   // Native --agent-id is NOT an authorization boundary. Validate before any native call.
@@ -491,5 +507,6 @@ export async function executeDesktopTool(
     result=await runNative(command,args,Math.min(input.timeoutMs??15000,120000)+2500,160*1024,signal);
   }
   refOwnership.remember(result,grantId,sessionId);
-  return {...result,desktop:{sessionId,engine:'agent-desktop',policy:desktopPolicy()}};
+  return {...result,desktop:{sessionId,engine:'agent-desktop',policy:desktopPolicy(),
+    ...(process.platform==='win32'?{cursorOverlay:'deferred'}:{})}};
 }
