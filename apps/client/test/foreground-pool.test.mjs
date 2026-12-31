@@ -46,6 +46,30 @@ test('queued timeout is independent of runtime command timeout',async()=>{
   await first;
 });
 
+test('desktop mutations share one serial slot without bypassing the foreground queue',async()=>{
+  const pool=new ForegroundPool(4);
+  const first=Promise.withResolvers(), last=Promise.withResolvers();
+  const starts=[];
+  const mutate=(id,hold)=>pool.run(id,async()=>{starts.push(id);await hold;},undefined,1000,true);
+  const a=mutate('a',first.promise);
+  const cancelled=mutate('b',Promise.resolve());
+  const read=pool.run('read',async()=>{starts.push('read');});
+  const c=mutate('c',last.promise);
+  await Promise.resolve();
+  assert.equal(pool.active,1);
+  assert.equal(pool.queued,3);
+  assert.equal(pool.cancelPending('b'),1);
+  await assert.rejects(cancelled,/CANCELLED/);
+  await read;
+  assert.deepEqual(starts,['a','read']);
+  first.resolve();
+  await a;
+  last.resolve();
+  await c;
+  assert.deepEqual(starts,['a','read','c']);
+  assert.equal(pool.active,0);
+});
+
 test('two real local batches and a standalone command share one four-slot pool',async()=>{
   const data=mkdtempSync(join(tmpdir(),'deskbeacon-pool-'));
   // Dynamic import ensures daemon state remains isolated from the live service.

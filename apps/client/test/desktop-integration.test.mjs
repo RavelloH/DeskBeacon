@@ -93,6 +93,59 @@ test('cancelled native operation refuses before binary discovery',async()=>{
     e=>e.code==='DESKTOP_CANCELLED'&&e.partialResult?.disposition?.delivery==='not_delivered');
 });
 
+test('desktop cancellation, deadline and output cap tear down the managed process tree',async t=>{
+ const {runDesktopProcess}=await import('../dist/desktop/native-process.js');
+ if(process.platform==='win32'){
+  const {resolveWindowsJobBinary}=await import('../dist/process.js');
+  try{resolveWindowsJobBinary();}catch{return t.skip('Windows Job helper is not built');}
+ }
+ const {mkdtemp,readFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {setTimeout:delay}=await import('node:timers/promises');
+ const root=await mkdtemp(join(tmpdir(),'deskbeacon-managed-desktop-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const heartbeat=[
+  'const {appendFileSync}=require("node:fs");',
+  'const tick=()=>appendFileSync(process.argv[1],".");',
+  'tick();setInterval(tick,25);',
+ ].join('');
+ const provider=[
+  'const {spawn}=require("node:child_process");',
+  'const child=spawn(process.execPath,["-e",process.argv[1],process.argv[2]],{stdio:"ignore"});',
+  'if(process.argv[3]==="output")setTimeout(()=>process.stdout.write("x".repeat(8192)),1200);',
+  'setInterval(()=>{},1000);',
+ ].join('');
+ for(const [mode,code] of [
+  ['cancel','DESKTOP_CANCELLED'],['deadline','DESKTOP_TIMEOUT'],['output','DESKTOP_OUTPUT_LIMIT'],
+ ]){
+  const file=join(root,mode);
+  const controller=new AbortController();
+  const signal=mode==='deadline'?AbortSignal.timeout(1800):controller.signal;
+  const result=runDesktopProcess(process.execPath,['-e',provider,heartbeat,file,mode],process.env,signal,2048);
+  const failure=assert.rejects(result,error=>error.code===code&&error.partialResult?.disposition?.retry==='unsafe');
+  try{
+   if(mode==='cancel'){
+    const start=Date.now();
+    while(Date.now()-start<1500&&!(await readFile(file).catch(()=>null)))await delay(25);
+    controller.abort();
+   }
+   await failure;
+   const stopped=await readFile(file,'utf8');
+   assert.ok(stopped.length>0,'descendant must have run before the interruption');
+   await delay(150);
+   assert.equal(await readFile(file,'utf8'),stopped,'descendant kept writing after the result');
+  }finally{controller.abort();}
+ }
+ if(process.platform==='win32'){
+  const text='桌面'.repeat(5000);
+  const result=await runDesktopProcess(process.execPath,['-e','console.log(process.argv[1])',text],
+    process.env,AbortSignal.timeout(5000),65536);
+  assert.equal(result.exitCode,0,result.stderr);
+  assert.equal(result.stdout.trim(),text);
+ }
+});
+
 test('journal does not persist Desktop input text, accessible values or screenshot bytes',async()=>{
  const {RecordJournal}=await import('../dist/record-journal.js');
  const {mkdtempSync,readFileSync,rmSync}=await import('node:fs');

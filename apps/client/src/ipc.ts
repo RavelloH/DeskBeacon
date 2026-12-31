@@ -312,7 +312,7 @@ export function startIpc(daemon:ClientDaemon,onExit?:()=>Promise<void>){
            else if(request.action==='task-logs')result=daemon.supervisor.active()
              .filter(task=>task.kind==='background'&&(!Array.isArray(request.taskIds)||request.taskIds.includes(task.id)))
              .map(task=>({id:task.id,line:daemon.supervisor.latestLine(task.id)}));
-           else if(request.action==='stop')result=await daemon.supervisor.stop(String(request.taskId));
+           else if(request.action==='stop')result=await daemon.stopTask(String(request.taskId));
            else if(request.action==='exit'){
              result={stopping:true};
              setImmediate(()=>{void (onExit?onExit():daemon.shutdown().then(()=>closeIpc(server)))

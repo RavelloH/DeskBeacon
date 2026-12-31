@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { platform, tmpdir } from 'node:os';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import type {RecordJournal} from './record-journal.js';
 import {logEvent,withLogContext} from './diagnostics.js';
@@ -35,7 +35,10 @@ export function resolveWindowsJobBinary(platform=process.platform,arch=process.a
  throw Error('WINDOWS_JOB_HELPER_MISSING: Install the optional native package '+name+
   ' (check npm install --omit=optional and architecture); refusing uncontained execution');
 }
-function stopTree(proc:ChildProcessWithoutNullStreams,jobManaged=false):Promise<void>{
+export function windowsJobArgs(file:string,args:string[],cwd=process.cwd()):string[]{
+ return [Buffer.from(JSON.stringify({File:file,Args:args,Cwd:cwd,ParentPid:process.pid}),'utf8').toString('base64')];
+}
+export function stopTree(proc:ChildProcess,jobManaged=false):Promise<void>{
   return new Promise(resolve=>{
     if(!proc.pid) return resolve();
     if(process.platform==='win32'&&jobManaged){
@@ -109,7 +112,7 @@ export class TaskSupervisor{
    let child:ChildProcessWithoutNullStreams;
    const jobManaged=process.platform==='win32';
    const exe=jobManaged?resolveWindowsJobBinary():p.exe;
-   const args=jobManaged?[Buffer.from(JSON.stringify({File:p.exe,Args:p.args,Cwd:p.cwd,ParentPid:process.pid}),'utf8').toString('base64')]:p.args;
+   const args=jobManaged?windowsJobArgs(p.exe,p.args,p.cwd):p.args;
    try{child=spawn(exe,args,{cwd:p.cwd,env:{...process.env,...c.env},windowsHide:true,detached:process.platform!=='win32',stdio:'pipe'}) as ChildProcessWithoutNullStreams;}
    catch(e){logEvent('execution','process.spawn_failed','error',{operationId:id,error:e,program:p.exe,cwd:p.cwd});throw Error('SPAWN_FAILED: '+String(e));}
    logEvent('execution','process.spawned','debug',{operationId:id,pid:child.pid??null,executionMode:fg?'foreground':'background',program:p.exe});

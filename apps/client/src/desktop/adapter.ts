@@ -1,7 +1,7 @@
-import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {desktopExecutable} from './executable.js';
 import {desktopProviderEnvironment} from './native-environment.js';
+import {desktopInterrupted,nativeError,runDesktopProcess} from './native-process.js';
 import {desktopPolicy,requireDesktopPermission} from './policy.js';
 import {DesktopRefOwnership} from './ref-ownership.js';
 
@@ -52,69 +52,44 @@ function enabled(args:string[],name:string,value:unknown):void{
   if(value===true)args.push(name);
 }
 
-function nativeError(code:string,message:string,partialResult?:unknown):Error{
-  const err=Object.assign(new Error(code+': '+message.slice(0,1200)),{code,
-    ...(partialResult===undefined?{}:{partialResult})});
-  return err;
-}
-
 /** Invoke the package's exact native binary, without shell interpretation or command interpolation. */
 export async function runNative(command:string,args:string[],timeoutMs=15000,maxBytes=160*1024,signal?:AbortSignal):Promise<Record<string,any>>{
-  const start=performance.now();
   const deadline=AbortSignal.timeout(timeoutMs);
-  const setupSignal=signal?AbortSignal.any([signal,deadline]):deadline;
-  const notDelivered={disposition:{delivery:'not_delivered',retry:'safe'}};
+  const callSignal=signal?AbortSignal.any([signal,deadline]):deadline;
   const checkSetup=()=>{
-    if(signal?.aborted)throw nativeError('DESKTOP_CANCELLED','Operation cancelled before delivery',notDelivered);
-    if(deadline.aborted||performance.now()-start>=timeoutMs)throw nativeError('DESKTOP_TIMEOUT','Desktop deadline expired before delivery',notDelivered);
+    if(callSignal.aborted)throw desktopInterrupted(callSignal.reason?.name==='TimeoutError',false);
   };
   checkSetup();
   const executable=await desktopExecutable();
   let env:NodeJS.ProcessEnv;
-  try{env=await desktopProviderEnvironment(setupSignal);}
+  try{env=await desktopProviderEnvironment(callSignal);}
   catch{
     checkSetup();
-    throw nativeError('DESKTOP_STATE_UNAVAILABLE','The private desktop state directory could not be initialized',notDelivered);
+    throw nativeError('DESKTOP_STATE_UNAVAILABLE','The private desktop state directory could not be initialized',
+      {disposition:{delivery:'not_delivered',retry:'safe'}});
   }
-  checkSetup();
-  return new Promise((resolve,reject)=>{
-    const child=spawn(executable,[command,...args],{windowsHide:true,stdio:['ignore','pipe','pipe'],signal,env});
-    let stdout='',stderr='',bytes=0,settled=false,timedOut=false;
-    const finish=(error?:Error,result?:Record<string,any>)=>{
-      if(settled)return;settled=true;clearTimeout(timer);
-      if(error)reject(error);else resolve(result!);
-    };
-    const timer=setTimeout(()=>{
-      timedOut=true;child.kill();
-    },Math.max(1,timeoutMs-(performance.now()-start)));
-    child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
-    const accumulate=(target:'stdout'|'stderr',chunk:string)=>{
-      bytes+=Buffer.byteLength(chunk);
-      if(bytes>maxBytes){child.kill();finish(nativeError('DESKTOP_OUTPUT_LIMIT','Native output exceeded response limit'));return;}
-      if(target==='stdout')stdout+=chunk;else stderr+=chunk;
-    };
-    child.stdout.on('data',(chunk:string)=>accumulate('stdout',chunk));
-    child.stderr.on('data',(chunk:string)=>accumulate('stderr',chunk));
-    child.on('error',(error)=>finish(signal?.aborted?
-      nativeError('DESKTOP_CANCELLED','Desktop subprocess cancelled; delivery may be unknown',
-        {disposition:{delivery:'delivered_unverified',retry:'unsafe'}}):
-      nativeError('DESKTOP_EXECUTION_FAILED',error.message)));
-    child.on('close',(exitCode)=>{
-      if(settled)return;
-      if(timedOut)return finish(nativeError('DESKTOP_TIMEOUT','Native command exceeded deadline; action delivery may be unknown'));
-      let envelope:Record<string,any>;
-      try{envelope=JSON.parse(stdout.trim());}
-      catch{return finish(nativeError('DESKTOP_RESULT_INVALID','Invalid JSON envelope from native CLI (exit '+exitCode+')')); }
-      if(envelope.ok!==true || exitCode!==0){
-        const detail=envelope.error??{};
-        return finish(nativeError(
-          /^[A-Z][A-Z0-9_]{2,63}$/.test(String(detail.code??''))?detail.code:'DESKTOP_ACTION_FAILED',
-          String(detail.message??'agent-desktop failed'),
-          {disposition:detail.disposition,details:detail.details,suggestion:detail.suggestion}));
-      }
-      return finish(undefined,envelope);
-    });
-  });
+  // Win32 launch uses CreateProcessW without job breakaway. Its explicitly
+  // launched application must survive the command, just like the cursor
+  // renderer owned by a visual session on platforms where it is enabled.
+  const keepChildren=(process.platform==='win32'&&command==='launch')||
+    (command==='session'&&args[0]==='start'&&args.includes('--cursor'));
+  const {stdout,stderr,exitCode}=await runDesktopProcess(executable,[command,...args],env,callSignal,maxBytes,keepChildren);
+  const uncertain={delivery:'delivered_unverified',retry:'unsafe'};
+  if(exitCode===125&&stderr.includes('DESKBEACON_JOB_ERROR:'))
+    throw nativeError('DESKTOP_EXECUTION_FAILED','Desktop process containment could not be established',{disposition:uncertain});
+  let envelope:Record<string,any>;
+  try{envelope=JSON.parse(stdout.trim());}
+  catch{throw nativeError('DESKTOP_RESULT_INVALID','Invalid JSON envelope from native CLI (exit '+exitCode+')',{disposition:uncertain});}
+  if(!envelope||typeof envelope.ok!=='boolean')
+    throw nativeError('DESKTOP_RESULT_INVALID','Invalid native CLI result envelope',{disposition:uncertain});
+  if(!envelope.ok||exitCode!==0){
+    const detail=envelope.error??{};
+    throw nativeError(
+      /^[A-Z][A-Z0-9_]{2,63}$/.test(String(detail.code??''))?detail.code:'DESKTOP_ACTION_FAILED',
+      String(detail.message??'agent-desktop failed'),
+      {disposition:detail.disposition??uncertain,details:detail.details,suggestion:detail.suggestion});
+  }
+  return envelope;
 }
 
 
@@ -339,6 +314,9 @@ export function unverifiedTextCommit(native:Record<string,any>):Record<string,an
 export async function executeDesktopTool(
   tool:string,input:Input,grantId:string,signal?:AbortSignal,
 ):Promise<Record<string,unknown>>{
+  const operationDeadline=AbortSignal.timeout(Math.min(input.timeoutMs??15000,120000)+2500);
+  signal=signal?AbortSignal.any([signal,operationDeadline]):operationDeadline;
+  if(signal.aborted)throw desktopInterrupted(signal.reason?.name==='TimeoutError',false);
   requireDesktopPermission(tool,input);
   // Reject foreign and unknown refs BEFORE creating a shared cursor native session.
   refOwnership.assertInputs(input,grantId);

@@ -24,12 +24,16 @@ import {activityPage, type ActivityPageOptions} from './activity-query.js';
 import {logEvent} from './diagnostics.js';
 import {codeVersion} from './version.js';
 import {normalizeDesktopMode,normalizeDesktopCursor} from './desktop/defaults.js';
+import {isDesktopObservation} from './desktop/policy.js';
 
 
 
 const now=()=>new Date().toISOString();
 const sha=(value:string)=>createHash('sha256').update(value).digest('hex');
 const err=(e:unknown)=>e instanceof Error?e.message:String(e);
+function isDesktopForeground(tool:string,input:Record<string,any>):boolean{
+  return tool.startsWith('desktop_')||(tool==='screen_capture'&&(input.target==='app'||input.target==='window'));
+}
 function safeActorName(value:unknown):string|null{
   if(typeof value!=='string')return null;
   const cleaned=value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
@@ -54,8 +58,9 @@ export class ClientDaemon extends EventEmitter {
   private operationInFlight=new Set<string>();
   // Never persist sensitive UI/image responses; keep only unacknowledged live responses in memory.
   private volatileResults=new Map<string,unknown>();
-  private desktopControllers=new Map<string,AbortController>();
+  private desktopOperations=new Map<string,{controller:AbortController;tool:string;start:number}>();
   private desktopAdapterUsed=false;
+  private desktopDisconnectExpired=false;
   private disconnectTimer:NodeJS.Timeout|undefined;
   private keepaliveTimer:NodeJS.Timeout|undefined;
   private handshakeTimer:NodeJS.Timeout|undefined;
@@ -187,7 +192,9 @@ export class ClientDaemon extends EventEmitter {
       ...systemMemory,
       cpuPercent:Math.round(this.cpuPercent*10)/10,latencyMs:this.latencyMs,activityRevision:this.activityRevision,
       lastHeartbeatAt:this.lastHeartbeatAt,heartbeatMisses:this.heartbeatMisses,operationsTotal:total.total,
-      active:this.supervisor.active().map(task=>{
+      active:[...this.supervisor.active(),...[...this.desktopOperations].map(([id,operation])=>({
+        id:id.split(':')[0]!,description:operation.tool,start:operation.start,kind:'foreground',
+      }))].map(task=>{
         const row=this.db.prepare('SELECT actor_name,grant_id,request_json,cwd FROM activity WHERE id=?').get(task.id) as
           {actor_name:string|null;grant_id:string;request_json:string|null;cwd:string|null}|undefined;
         return {...task,...(row?{actorName:row.actor_name,grantId:row.grant_id,requestJson:row.request_json,cwd:row.cwd}:{})};
@@ -374,10 +381,17 @@ export class ClientDaemon extends EventEmitter {
       this.heartbeatAwaiting=false;this.latencyMs=null;this.emit('change');
       // shutdown() closes the socket asynchronously; never create a new 60s timer afterward.
       if(this.stopped)return;
+      if(code===4003){
+        this.desktopDisconnectExpired=true;
+        this.cancelDesktopOperations();
+        void this.disposeDesktopRuntime();
+      }
       if(this.disconnectTimer)clearTimeout(this.disconnectTimer);
       this.disconnectTimer=setTimeout(()=>{
         if(this.ready||this.stopped)return;
         this.recordConnection('disconnect_grace_expired','foreground cancellation');
+        this.desktopDisconnectExpired=true;
+        this.cancelDesktopOperations();
         for(const task of this.supervisor.active().filter(x=>x.kind==='foreground')){
           void this.supervisor.stop(task.id).catch(e=>logEvent('execution','foreground.stop_failed','error',{operationId:task.id,error:e}));
         }
@@ -401,6 +415,24 @@ export class ClientDaemon extends EventEmitter {
     const {disposeDesktopSessions}=await import('./desktop/adapter.js');
     await disposeDesktopSessions();
   }
+  private cancelDesktopOperations(operationId?:string):number{
+    let count=0;
+    for(const [id,{controller}] of this.desktopOperations){
+      if(operationId!==undefined&&id!==operationId&&!id.startsWith(operationId+':'))continue;
+      if(controller.signal.aborted)continue;
+      controller.abort();
+      this.supervisor.foregroundPool.cancelPending(id);
+      count++;
+    }
+    return count;
+  }
+  async stopTask(operationId:string){
+    const desktop=this.cancelDesktopOperations(operationId);
+    const result=await this.supervisor.stop(operationId);
+    if(!desktop)return result;
+    return {stopped:true,taskId:operationId,desktopOperationsSignalled:desktop,
+      processesSignalled:result.processesSignalled??0,queuedCancelled:result.queuedCancelled??0};
+  }
   /** Reloads network routing on the next connection attempt without restarting the service. */
   reconnectForProxyChange(){if(!this.stopped)this.ws?.terminate();}
   stop(){
@@ -411,7 +443,7 @@ export class ClientDaemon extends EventEmitter {
     if(this.keepaliveTimer)clearInterval(this.keepaliveTimer);
     if(this.handshakeTimer)clearTimeout(this.handshakeTimer);
     if(this.reconnectTimer)clearTimeout(this.reconnectTimer);
-    for(const controller of this.desktopControllers.values())controller.abort();
+    this.cancelDesktopOperations();
     void this.disposeDesktopRuntime();
     this.ws?.close();this.journal.closeAll();this.db.close();
   }
@@ -426,11 +458,11 @@ export class ClientDaemon extends EventEmitter {
     // Shutdown does not require a WebSocket close handshake. terminate() releases
     // the transport immediately rather than waiting up to 30 seconds.
     this.ws?.terminate();
-    for(const controller of this.desktopControllers.values())controller.abort();
+    this.cancelDesktopOperations();
     const ids=new Set(this.supervisor.active().map(task=>task.id.split(':')[0]!));
     await Promise.allSettled([...ids].map(id=>this.supervisor.stop(id)));
     const deadline=Date.now()+7500;
-    while((this.supervisor.active().length||this.desktopControllers.size)&&Date.now()<deadline){
+    while((this.supervisor.active().length||this.desktopOperations.size)&&Date.now()<deadline){
       await new Promise(resolve=>setTimeout(resolve,75));
     }
     await this.disposeDesktopRuntime();
@@ -495,6 +527,7 @@ export class ClientDaemon extends EventEmitter {
     const m=msg.data;
     if(m.type==='device.ready'){
       this.epoch=m.connectionEpoch;this.ready=true;
+      this.desktopDisconnectExpired=false;
       if(m.payload.deviceName)this.persistDeviceName(m.payload.deviceName);
       this.recordConnection('device_ready','epoch='+this.epoch);
       this.state='connected';this.emit('change');
@@ -527,11 +560,7 @@ export class ClientDaemon extends EventEmitter {
       return;
     }
     if(m.type==='operation.dispatch')await this.dispatch(m);
-    else if(m.type==='foreground.cancel'){
-      for(const [id,controller] of this.desktopControllers)
-        if(id===m.operationId||id.startsWith(m.operationId+':'))controller.abort();
-      await this.supervisor.stop(m.operationId);
-    }
+    else if(m.type==='foreground.cancel')await this.stopTask(m.operationId);
   }
   private async dispatch(m:Extract<ProtocolMessage,{type:'operation.dispatch'}>){
     const opId=m.operationId,tool=m.toolName,input=m.input as Record<string,any>;
@@ -573,15 +602,16 @@ export class ClientDaemon extends EventEmitter {
     const pathHint=input.path??input.sourcePath??input.targetPath;
     const cwd=String(input.command?.cwd??input.cwd??
       (fileAction&&typeof pathHint==='string'?dirname(pathHint):pathHint)??process.cwd());
+    const queued=tool==='exec_foreground'||isDesktopForeground(tool,input);
     this.db.prepare('INSERT OR REPLACE INTO activity(id,grant_id,actor_name,tool,description,status,time,cwd,request_json,record_path,record_state,outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(opId,m.grantId,actorName,tool,description,(tool==='exec_foreground'||tool.startsWith('desktop_'))?'queued':'running',started,redactRemoteSecrets(cwd),null,journalPath,'ready','running');
+      .run(opId,m.grantId,actorName,tool,description,queued?'queued':'running',started,redactRemoteSecrets(cwd),null,journalPath,'ready','running');
     this.activityRevision++;
     this.emit('change');
     // Acceptance is already persisted locally. A disconnect during the ACK
     // must not silently prevent an otherwise valid, once-only execution.
     try{this.send({type:'operation.accepted',operationId:opId,payload:{acceptedAt:now()}});}
     catch{this.recordConnection('operation_ack_deferred','accepted '+opId);}
-    if(tool!=='exec_foreground'&&!tool.startsWith('desktop_')){
+    if(!queued){
       try{this.send({type:'operation.started',operationId:opId,payload:{startedAt:now()}});}
       catch{this.recordConnection('operation_ack_deferred','started '+opId);}
     }
@@ -641,24 +671,29 @@ export class ClientDaemon extends EventEmitter {
     }
   }
   private async execute(tool:string,input:Record<string,any>,operationId:string,grantId:string):Promise<any>{
-    if(tool.startsWith('desktop_')){
-      // Reject unsupported hosts before any import of the native Desktop Adapter.
-      const {assertDesktopPlatform}=await import('./desktop/platform.js');
-      assertDesktopPlatform();
+    if(isDesktopForeground(tool,input)){
+      if(this.stopped||this.desktopDisconnectExpired||this.supervisor.isCancelled(operationId))
+        throw Error('DESKTOP_CANCELLED: Operation cancelled before delivery');
       const controller=new AbortController();
-      this.desktopControllers.set(operationId,controller);
+      this.desktopOperations.set(operationId,{controller,tool,start:Date.now()});
       try{return await this.supervisor.foregroundPool.run(operationId,async()=>{
-        if(controller.signal.aborted||this.supervisor.isCancelled(operationId))
-          throw Error('DESKTOP_CANCELLED: Operation cancelled before delivery');
-        const {executeDesktopTool}=await import('./desktop/adapter.js');
+        // Reject unsupported hosts before any import of the native Desktop Adapter.
+        const {assertDesktopPlatform}=await import('./desktop/platform.js');
+        assertDesktopPlatform();
         this.desktopAdapterUsed=true;
+        if(tool==='screen_capture'){
+          const {captureDesktopWindow}=await import('./desktop/screenshot.js');
+          return captureDesktopWindow(input,grantId,controller.signal);
+        }
+        const {executeDesktopTool}=await import('./desktop/adapter.js');
         return executeDesktopTool(tool,input,grantId,controller.signal);
       },operationId.includes(':')?undefined:()=>{
         this.db.prepare("UPDATE activity SET status='running' WHERE id=?").run(operationId);
         this.activityRevision++;this.emit('change');
         try{this.send({type:'operation.started',operationId,payload:{startedAt:now()}});}
         catch{this.recordConnection('operation_ack_deferred','started '+operationId);}
-      });}finally{this.desktopControllers.delete(operationId);}
+      },LIMITS.localQueueWaitMs,!isDesktopObservation(tool,input));}
+      finally{this.desktopOperations.delete(operationId);}
     }
     if(tool==='batch'){
       const batch=input as BatchInput;
@@ -779,16 +814,6 @@ export class ClientDaemon extends EventEmitter {
     }
     if(tool==='net_ports')return systemTool(tool,input);
     if(tool.startsWith('net_')||tool==='http_request')return networkTool(tool,input);
-    if(tool==='screen_capture'&&(input.target==='app'||input.target==='window')){
-      const {assertDesktopPlatform}=await import('./desktop/platform.js');
-      assertDesktopPlatform();
-      const {captureDesktopWindow}=await import('./desktop/screenshot.js');
-      this.desktopAdapterUsed=true;
-      const controller=new AbortController();
-      this.desktopControllers.set(operationId,controller);
-      try{return await captureDesktopWindow(input,grantId,controller.signal);}
-      finally{this.desktopControllers.delete(operationId);}
-    }
     if(tool.startsWith('system_')||tool==='screen_capture')return systemTool(tool,input);
     if(tool==='transfer_upload'){
       if(!input.dataBase64)throw Error('UNSUPPORTED_HOST_TRANSFER: inline data required');
