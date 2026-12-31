@@ -64,6 +64,10 @@ export class DesktopRefOwnership {
   for(const [key,owner] of this.owners)
    if(owner.sessionId===sessionId)this.owners.delete(key);
  }
+ clearGrant(grantId:string):void{
+  for(const [key,owner] of this.owners)
+   if(owner.grantId===grantId)this.owners.delete(key);
+ }
  clear():void{this.owners.clear();}
  private forbidden(message:string):Error{
   return Object.assign(new Error('DESKTOP_REF_FORBIDDEN: '+message),

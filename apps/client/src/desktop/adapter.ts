@@ -39,6 +39,14 @@ export async function disposeDesktopSessions():Promise<void>{
  refOwnership.clear();
  await Promise.allSettled(sessions.map(id=>runNative('session',['end',id],10000)));
 }
+export async function disposeDesktopGrant(grantId:string):Promise<void>{
+ const sessions=[...ownedSessions].filter(([,owner])=>owner===grantId).map(([id])=>id);
+ for(const id of sessions)ownedSessions.delete(id);
+ refOwnership.clearGrant(grantId);
+ // Explicit sessions are normally small. Never start one process per session
+ // concurrently during cleanup.
+ for(const id of sessions)await runNative('session',['end',id],10000).catch(()=>{});
+}
 
 // Native snapshots are private to the OAuth grant, not to the desktop as a whole.
 export function namespace(grantId:string):string{
@@ -328,6 +336,7 @@ export async function executeDesktopTool(
   if(!cursorEnabled&&sharedCursorSession)await stopSharedCursor();
   const visualId=cursorEnabled&&tool!=='desktop_status'&&tool!=='desktop_session'&&!input.sessionId
     ?await sharedCursor():null;
+  if(signal.aborted)throw desktopInterrupted(signal.reason?.name==='TimeoutError',false);
   const sessionId=input.sessionId??visualId??namespace(grantId);
   // Native --agent-id is NOT an authorization boundary. Validate before any native call.
   refOwnership.assertInputs(input,grantId,sessionId);

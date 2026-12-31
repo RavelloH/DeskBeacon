@@ -10,6 +10,7 @@ const secret="valid test-only secret that is at least 32 bytes long";
 const origin="https://beacon.example.test";
 function fixture(){
  const used=new Set<string>(),rateKeys:string[]=[],revoked:string[]=[],kvWrites:string[]=[],deleted:string[]=[];
+ const desktopRevoked:Array<{deviceId:string;grantId:string}>=[];
  const grants=[
   {id:"grant-agent",clientId:"agent-client",userId:"owner",scope:["deskbeacon:agent"],metadata:{label:"ChatGPT"},createdAt:Date.now()},
   {id:"grant-device",clientId:"device-client",userId:"owner",scope:["deskbeacon:device"],metadata:{label:"Termux"},createdAt:Date.now()}
@@ -33,6 +34,10 @@ function fixture(){
       return Response.json({consumed:!present},{status:present?409:200});
      }
      if(pathname==="/revoke"){revoked.push(id);return Response.json({revoked:true});}
+     if(pathname==="/desktop/revoke"){
+      desktopRevoked.push({deviceId:id,grantId:JSON.parse(String(options?.body)).grantId});
+      return Response.json({revoked:true});
+     }
      if(pathname==="/status")return Response.json({online:true});
      return new Response(null,{status:404});
     }
@@ -43,7 +48,7 @@ function fixture(){
   listUserGrants:async()=>({items:grants}),
   revokeGrant:async(id:string)=>{const index=grants.findIndex(x=>x.id===id);if(index>=0)grants.splice(index,1);}
  } as unknown as OAuthHelpers;
- return{env,oauth,grants,used,rateKeys,kvWrites,revoked,deleted};
+ return{env,oauth,grants,used,rateKeys,kvWrites,revoked,deleted,desktopRevoked};
 }
 async function getSolvedTicket(env:Env){
  const derived=createHash("sha256").update("deskbeacon:cap-core:v1:"+secret).digest("hex");
@@ -144,8 +149,8 @@ describe("CapJS and state-free admin protection",()=>{
   expect(revoked).toEqual(["device-client"]);
   expect(grants.find(x=>x.id==="grant-device-two")).toBeTruthy();
  });
- it("does not delete a device record when revoking an Agent Grant",async()=>{
-  const {env,oauth,deleted,revoked}=fixture();
+ it("delivers desktop Agent revocation and keeps the paired Device",async()=>{
+  const {env,oauth,deleted,revoked,desktopRevoked}=fixture();
   const {token}=await issueManagementToken(env);
   const response=await manageRoute(new Request(origin+"/manage/api/grants/grant-agent",{
     method:"DELETE",headers:{"authorization":"Bearer "+token}
@@ -153,5 +158,6 @@ describe("CapJS and state-free admin protection",()=>{
   expect(response.status).toBe(200);
   expect(deleted).toEqual([]);
   expect(revoked).toEqual([]);
+  expect(desktopRevoked).toEqual([{deviceId:"device-client",grantId:"grant-agent"}]);
  });
 });

@@ -128,7 +128,7 @@ describe('MCP action registry', () => {
   });
 });
 
-function fixture() {
+function fixture(lookupOAuthGrant?:()=>Promise<string|undefined>) {
   const dispatch = vi.fn(async (_url: string, options: RequestInit) => {
     const sent = JSON.parse(String(options.body)) as { name: ToolName; input: unknown; grantId: string };
     const { name, input, grantId } = sent;
@@ -138,7 +138,8 @@ function fixture() {
   const env = {
     DEVICE_SESSIONS: { idFromName: (id: string) => id, get: () => ({ fetch: dispatch }) },
   } as unknown as Env;
-  const handler = createMcpHandler(() => makeMcpServer(env, 'authorized-grant'), { legacy: 'stateless' });
+  const handler = createMcpHandler(() =>
+    makeMcpServer(env, 'authorized-grant',undefined,undefined,undefined,lookupOAuthGrant), { legacy: 'stateless' });
   let id = 0;
   const request = async (method: string, params: Record<string, unknown> = {}, modern = false) => {
     const headers: Record<string, string> = {
@@ -172,6 +173,20 @@ function fixture() {
 }
 
 describe('MCP HTTP protocol dispatch', () => {
+  it('links Desktop dispatch to the management grant without changing the runtime grant', async () => {
+    const lookup=vi.fn<()=>Promise<string|undefined>>().mockResolvedValueOnce('provider-grant').mockResolvedValueOnce(undefined);
+    const {call,dispatch}=fixture(lookup);
+    await call('fs_read',{deviceId,path:'a'});
+    expect(lookup).not.toHaveBeenCalled();
+    await call('desktop',{deviceId,action:'status',args:{}});
+    expect(JSON.parse(String(dispatch.mock.calls[1]?.[1].body))).toMatchObject({
+      name:'desktop_status',grantId:'authorized-grant',oauthGrantId:'provider-grant',
+    });
+    const denied=await call('desktop_status',{deviceId});
+    expect(denied.structuredContent.code).toBe('FORBIDDEN');
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it('refreshes the visible list while old names remain directly callable', async () => {
     const { request, call, dispatch } = fixture();
     await request('initialize', {

@@ -58,7 +58,8 @@ export class ClientDaemon extends EventEmitter {
   private operationInFlight=new Set<string>();
   // Never persist sensitive UI/image responses; keep only unacknowledged live responses in memory.
   private volatileResults=new Map<string,unknown>();
-  private desktopOperations=new Map<string,{controller:AbortController;tool:string;start:number}>();
+  private desktopOperations=new Map<string,{controller:AbortController;tool:string;start:number;grantId:string;finished:Promise<void>}>();
+  private revokedDesktopGrants=new Map<string,number>();
   private desktopAdapterUsed=false;
   private desktopDisconnectExpired=false;
   private disconnectTimer:NodeJS.Timeout|undefined;
@@ -384,7 +385,7 @@ export class ClientDaemon extends EventEmitter {
       if(code===4003){
         this.desktopDisconnectExpired=true;
         this.cancelDesktopOperations();
-        void this.disposeDesktopRuntime();
+        this.clearDesktopSessionsAfterDisconnect();
       }
       if(this.disconnectTimer)clearTimeout(this.disconnectTimer);
       this.disconnectTimer=setTimeout(()=>{
@@ -392,6 +393,7 @@ export class ClientDaemon extends EventEmitter {
         this.recordConnection('disconnect_grace_expired','foreground cancellation');
         this.desktopDisconnectExpired=true;
         this.cancelDesktopOperations();
+        if(code!==4003)this.clearDesktopSessionsAfterDisconnect();
         for(const task of this.supervisor.active().filter(x=>x.kind==='foreground')){
           void this.supervisor.stop(task.id).catch(e=>logEvent('execution','foreground.stop_failed','error',{operationId:task.id,error:e}));
         }
@@ -415,16 +417,37 @@ export class ClientDaemon extends EventEmitter {
     const {disposeDesktopSessions}=await import('./desktop/adapter.js');
     await disposeDesktopSessions();
   }
-  private cancelDesktopOperations(operationId?:string):number{
+  private clearDesktopSessionsAfterDisconnect(){
+    const pending=[...this.desktopOperations.values()].map(operation=>operation.finished);
+    void Promise.all(pending).then(()=>this.disposeDesktopRuntime()).catch(error=>{
+      logEvent('execution','desktop.dispose_failed','warn',{error});
+    });
+  }
+  private cancelDesktopOperations(operationId?:string,grantId?:string):number{
     let count=0;
-    for(const [id,{controller}] of this.desktopOperations){
+    for(const [id,operation] of this.desktopOperations){
       if(operationId!==undefined&&id!==operationId&&!id.startsWith(operationId+':'))continue;
+      if(grantId!==undefined&&operation.grantId!==grantId)continue;
+      const {controller}=operation;
       if(controller.signal.aborted)continue;
       controller.abort();
       this.supervisor.foregroundPool.cancelPending(id);
       count++;
     }
     return count;
+  }
+  private async revokeDesktopGrant(grantId:string,expiresAt:string){
+    const now=Date.now();
+    for(const [id,expiry] of this.revokedDesktopGrants)
+      if(expiry<=now)this.revokedDesktopGrants.delete(id);
+    this.revokedDesktopGrants.set(grantId,Date.parse(expiresAt));
+    const pending=[...this.desktopOperations.values()].filter(operation=>operation.grantId===grantId);
+    this.cancelDesktopOperations(undefined,grantId);
+    await Promise.all(pending.map(operation=>operation.finished));
+    if(this.desktopAdapterUsed){
+      const {disposeDesktopGrant}=await import('./desktop/adapter.js');
+      await disposeDesktopGrant(grantId);
+    }
   }
   async stopTask(operationId:string){
     const desktop=this.cancelDesktopOperations(operationId);
@@ -561,6 +584,7 @@ export class ClientDaemon extends EventEmitter {
     }
     if(m.type==='operation.dispatch')await this.dispatch(m);
     else if(m.type==='foreground.cancel')await this.stopTask(m.operationId);
+    else if(m.type==='desktop.grant.revoked')await this.revokeDesktopGrant(m.payload.grantId,m.payload.expiresAt);
   }
   private async dispatch(m:Extract<ProtocolMessage,{type:'operation.dispatch'}>){
     const opId=m.operationId,tool=m.toolName,input=m.input as Record<string,any>;
@@ -672,10 +696,14 @@ export class ClientDaemon extends EventEmitter {
   }
   private async execute(tool:string,input:Record<string,any>,operationId:string,grantId:string):Promise<any>{
     if(isDesktopForeground(tool,input)){
+      if((this.revokedDesktopGrants.get(grantId)??0)>Date.now())
+        throw Error('FORBIDDEN: Agent grant revoked');
       if(this.stopped||this.desktopDisconnectExpired||this.supervisor.isCancelled(operationId))
         throw Error('DESKTOP_CANCELLED: Operation cancelled before delivery');
       const controller=new AbortController();
-      this.desktopOperations.set(operationId,{controller,tool,start:Date.now()});
+      let finish!:()=>void;
+      const finished=new Promise<void>(resolve=>{finish=resolve;});
+      this.desktopOperations.set(operationId,{controller,tool,start:Date.now(),grantId,finished});
       try{return await this.supervisor.foregroundPool.run(operationId,async()=>{
         // Reject unsupported hosts before any import of the native Desktop Adapter.
         const {assertDesktopPlatform}=await import('./desktop/platform.js');
@@ -693,7 +721,7 @@ export class ClientDaemon extends EventEmitter {
         try{this.send({type:'operation.started',operationId,payload:{startedAt:now()}});}
         catch{this.recordConnection('operation_ack_deferred','started '+operationId);}
       },LIMITS.localQueueWaitMs,!isDesktopObservation(tool,input));}
-      finally{this.desktopOperations.delete(operationId);}
+      finally{this.desktopOperations.delete(operationId);finish();}
     }
     if(tool==='batch'){
       const batch=input as BatchInput;

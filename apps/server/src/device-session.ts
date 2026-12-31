@@ -9,7 +9,7 @@ type Waiter = {
   deadline:number; extraMs:number; suspendedAt?:number; expire:()=>void;
   disconnectTimer?:ReturnType<typeof setTimeout>;
 };
-type Rpc = { name: string; input: Record<string, unknown>; grantId: string; actorName?: string; operationId: string };
+type Rpc = { name: string; input: Record<string, unknown>; grantId: string; oauthGrantId?:string; actorName?: string; operationId: string };
 type Row = Record<string, any>;
 const FG = new Set(["exec_foreground"]);
 const HISTORY = new Set(["operation_get", "operation_output"]);
@@ -33,6 +33,9 @@ export class DeviceSession extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS desktop_revocations (oauth_grant_id TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS desktop_grant_links (grant_id TEXT PRIMARY KEY, oauth_grant_id TEXT NOT NULL)");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS desktop_grants_oauth ON desktop_grant_links(oauth_grant_id)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ops(id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, tool TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, idem TEXT UNIQUE, result TEXT, stdout_bytes INTEGER DEFAULT 0, stderr_bytes INTEGER DEFAULT 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS chunks(op_id TEXT NOT NULL, stream TEXT NOT NULL, idx INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY(op_id,stream,idx))");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS ops_expires ON ops(expires)");
@@ -57,6 +60,49 @@ export class DeviceSession extends DurableObject<Env> {
   }
   private epoch(): number {
     return Number((this.ctx.storage.sql.exec("SELECT value FROM state WHERE key='epoch'").toArray()[0] as Row | undefined)?.value ?? 0);
+  }
+  private grantRevoked(grantId:string,oauthGrantId?:string):boolean {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM desktop_revocations WHERE oauth_grant_id=COALESCE(?,(SELECT oauth_grant_id FROM desktop_grant_links WHERE grant_id=?)) AND expires>?",
+      oauthGrantId??null,grantId,Date.now()
+    ).toArray().length>0;
+  }
+  private notifyDesktopRevocation(socket:WebSocket,grantId:string,expires:number):void {
+    socket.send(JSON.stringify({version:PROTOCOL_VERSION,type:"desktop.grant.revoked",messageId:crypto.randomUUID(),
+      deviceId:"self",connectionEpoch:this.epoch(),payload:{grantId,expiresAt:new Date(expires).toISOString()}}));
+  }
+  private async revokeDesktop(request:Request):Promise<Response> {
+    if(request.method!=="POST")return json({error:"method_not_allowed"},405);
+    const body=await request.json().catch(()=>null) as {grantId?:unknown}|null;
+    const oauthGrantId=body?.grantId;
+    if(typeof oauthGrantId!=="string"||!/^[a-zA-Z0-9_-]{1,128}$/.test(oauthGrantId))
+      return json({error:"invalid_grant"},400);
+    const expires=Date.now()+LIMITS.operationTtlMs;
+    this.ctx.storage.sql.exec("INSERT INTO desktop_revocations(oauth_grant_id,expires) VALUES(?,?) ON CONFLICT(oauth_grant_id) DO UPDATE SET expires=excluded.expires",oauthGrantId,expires);
+    const socket=this.currentSocket();
+    if(socket){
+      for(const row of this.ctx.storage.sql.exec("SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?",oauthGrantId)){
+        try{this.notifyDesktopRevocation(socket,String(row.grant_id),expires);}catch{/* Replay on reconnect. */}
+      }
+    }
+    const pending=this.ctx.storage.sql.exec(
+      "SELECT id FROM ops WHERE grant_id IN (SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?) AND status IN ('dispatched','accepted','running') AND (tool GLOB 'desktop_*' OR tool='screen_capture')",oauthGrantId
+    ).toArray() as Row[];
+    for(const {id} of pending){
+      this.pendingDispatches.delete(id);
+      // Also cancel by operation ID so older connected runtimes stop the
+      // desktop commands they already accepted.
+      if(socket){
+        try{socket.send(JSON.stringify({version:PROTOCOL_VERSION,type:"foreground.cancel",messageId:crypto.randomUUID(),
+          deviceId:"self",connectionEpoch:this.epoch(),operationId:id,payload:{reason:"Agent grant revoked"}}));
+          continue;
+        }catch{/* The device may have disconnected after the first notification. */}
+      }
+      this.finish(id,failure("FORBIDDEN","Agent grant revoked; inspect any effects before taking further action",id,
+        {disposition:{delivery:"delivered_unverified",retry:"unsafe"}}),"cancelled");
+    }
+    await this.scheduleRetention();
+    return json({revoked:true});
   }
   /** Suspend a live RPC while disconnected; wake only on a real connection event or timeout. */
   private async waitForSocket(maxWaitMs:number):Promise<WebSocket|null>{
@@ -125,6 +171,7 @@ export class DeviceSession extends DurableObject<Env> {
       for(const ws of this.ctx.getWebSockets())if(ws.readyState===WebSocket.OPEN)ws.close(4003,"device authorization revoked");
       return json({revoked:true});
     }
+    if(pathname==="/desktop/revoke")return this.revokeDesktop(request);
     if (pathname === "/connect") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json(failure("INVALID_INPUT","Expected WebSocket upgrade"),426);
       const deviceId = request.headers.get("x-device-id");
@@ -151,6 +198,8 @@ export class DeviceSession extends DurableObject<Env> {
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify({ version:PROTOCOL_VERSION, type:"device.ready", messageId:crypto.randomUUID(),
         deviceId:"self", connectionEpoch:next, payload:{ready:true,...(record?.label?{deviceName:record.label}:{})} }));
+      for(const row of this.ctx.storage.sql.exec("SELECT grant_id,expires FROM desktop_revocations JOIN desktop_grant_links USING(oauth_grant_id) WHERE expires>?",Date.now()))
+        this.notifyDesktopRevocation(server,String(row.grant_id),Number(row.expires));
       // Reconnection itself is the only retry trigger; no background polling or Alarm.
       for(const notify of [...this.socketWaiters])notify(server);
       for(const [id,pending] of this.pendingDispatches){
@@ -167,6 +216,9 @@ export class DeviceSession extends DurableObject<Env> {
       if(!body || typeof body.name!=="string" || typeof body.operationId!=="string" ||
         typeof body.grantId!=="string" || !body.input || typeof body.input!=="object")
         return json(failure("INVALID_INPUT","Invalid RPC message"),400);
+      if(this.grantRevoked(body.grantId,body.oauthGrantId))return json(failure("FORBIDDEN","Agent grant revoked",body.operationId),403);
+      if(body.oauthGrantId!==undefined)
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO desktop_grant_links(grant_id,oauth_grant_id) VALUES(?,?)",body.grantId,body.oauthGrantId);
       if(HISTORY.has(body.name)) return json(this.readHistory(body));
       // The DO forwards independent Agent calls immediately. The client owns the
       // sole FIFO queue and its four command slots, including commands in batches.
@@ -219,6 +271,7 @@ export class DeviceSession extends DurableObject<Env> {
       (body.name==='screen_capture'&&['app','window'].includes(String(body.input.target)));
     const input=body.input;
     const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([body.name,input])));
+    if(this.grantRevoked(body.grantId,body.oauthGrantId))return failure("FORBIDDEN","Agent grant revoked",body.operationId);
     const requestHash=Array.from(new Uint8Array(digest)).map(x=>x.toString(16).padStart(2,"0")).join("");
     const existingKey=typeof body.input.idempotencyKey==="string" ? body.grantId+":"+body.input.idempotencyKey : null;
     if(existingKey) {
@@ -237,6 +290,7 @@ export class DeviceSession extends DurableObject<Env> {
     }
     if(!this.currentSocket()&&!await this.waitForSocket(LIMITS.shortDisconnectGraceMs))
       return failure("DEVICE_OFFLINE","Device did not reconnect within the 60s dispatch window; command was not sent",body.operationId);
+    if(this.grantRevoked(body.grantId,body.oauthGrantId))return failure("FORBIDDEN","Agent grant revoked",body.operationId);
     const opId=body.operationId;
     const timeout=Math.min(LIMITS.maxForegroundTimeoutMs,Math.max(1000,Number(body.input.timeoutMs??((body.input.command as Record<string,unknown>|undefined)?.timeoutMs)??(body.name==='batch'?LIMITS.maxForegroundTimeoutMs:isFg?LIMITS.defaultForegroundTimeoutMs:30_000))));
     const totalWaitMs=timeout+(canCancel?LIMITS.localQueueWaitMs:0);
@@ -291,7 +345,12 @@ export class DeviceSession extends DurableObject<Env> {
   private finish(id:string,result:Record<string,unknown>,status:string) {
     this.pendingDispatches.delete(id);
     const row=this.lookup(id);
-    if(!row) return;
+    if(!row||row.status==="cancelled") return;
+    if((row.tool.startsWith("desktop_")||row.tool==="screen_capture")&&this.grantRevoked(row.grant_id)){
+      result=failure("FORBIDDEN","Agent grant revoked; inspect any effects before taking further action",id,
+        result.partialResult??{disposition:{delivery:"delivered_unverified",retry:"unsafe"}});
+      status="cancelled";
+    }
     const fg=FG.has(row.tool);
     // Never persist transfer file contents, screenshots, or other binary-bearing tool data.
     const safe=JSON.parse(JSON.stringify(result,(key,value)=>{
@@ -321,9 +380,11 @@ export class DeviceSession extends DurableObject<Env> {
     const expired=this.ctx.storage.sql.exec("SELECT id FROM ops WHERE expires<?",now).toArray() as Row[];
     for(const {id} of expired) this.ctx.storage.sql.exec("DELETE FROM chunks WHERE op_id=?",id);
     this.ctx.storage.sql.exec("DELETE FROM ops WHERE expires<?",now);
+    this.ctx.storage.sql.exec("DELETE FROM desktop_grant_links WHERE oauth_grant_id IN (SELECT oauth_grant_id FROM desktop_revocations WHERE expires<=?)",now);
+    this.ctx.storage.sql.exec("DELETE FROM desktop_revocations WHERE expires<=?",now);
     const kept=Number((this.ctx.storage.sql.exec("SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0) AS n FROM chunks").one() as Row).n);
     this.setHistorySize(kept);
-    if((this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM ops").one() as Row).n>0)
+    if(Number(this.ctx.storage.sql.exec("SELECT (SELECT COUNT(*) FROM ops)+(SELECT COUNT(*) FROM desktop_revocations) AS n").one().n)>0)
       await this.ctx.storage.setAlarm(now+LIMITS.operationTtlMs);
   }
 

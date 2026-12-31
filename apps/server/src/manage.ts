@@ -59,6 +59,19 @@ export async function manageRoute(request:Request,env:Env,oauth:OAuthHelpers):Pr
   const grants=await listOwnerGrants(oauth);
   const owned=grants.find(grant=>grant.id===grantId);
   if(!owned)return json({error:"grant_not_found"},404);
+  if(owned.scope.includes("deskbeacon:agent")){
+   // Deliver desktop revocation even if a device is currently disconnected.
+   // Clear the OAuth grant after recording revocation at each device, so a
+   // failed DO request can be retried through the same management endpoint.
+   const devices=[...activeDeviceClientIds(grants)];
+   for(let offset=0;offset<devices.length;offset+=8){
+    const responses=await Promise.all(devices.slice(offset,offset+8).map(deviceId=>
+     env.DEVICE_SESSIONS.get(env.DEVICE_SESSIONS.idFromName(deviceId)).fetch("https://device.internal/desktop/revoke",{
+      method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({grantId}),
+     })));
+    if(responses.some(response=>!response.ok))throw new Error("Desktop grant revocation failed");
+   }
+  }
   await oauth.revokeGrant(grantId,"owner");
   if(owned.scope.includes("deskbeacon:device")){
    // Closing the old connection is required even if a second grant exists.

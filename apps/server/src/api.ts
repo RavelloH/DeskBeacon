@@ -10,7 +10,7 @@ import { getMcpHelp, listMcpTools, resolveMcpCall } from "./mcp-registry.js";
 import { parseRemoteRequest } from "./remote-transfer-contract.js";
 import { r2Settings } from "./remote-transfer-r2.js";
 
-type ApiCtx = ExecutionContext & { props?: GrantProps; auth?: { scope?: string[]; clientId?: string } };
+type ApiCtx = ExecutionContext & { props?: GrantProps; auth?: { scope?: string[]; clientId?: string; token?: string } };
 const scopeAgent = "deskbeacon:agent", scopeDevice = "deskbeacon:device";
 
 async function registry(env: Env, oauth: Pick<OAuthHelpers,"listUserGrants">): Promise<DeviceRecord[]> {
@@ -34,7 +34,7 @@ function secureError(code: string, message: string, operationId?: string): Recor
   return { isError: true, code, message, ...(operationId ? { operationId } : {}) };
 }
 
-export async function dispatchTool(env: Env, name: ToolName, input: unknown, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">): Promise<Record<string,unknown>> {
+export async function dispatchTool(env: Env, name: ToolName, input: unknown, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">, oauthGrantId?:string): Promise<Record<string,unknown>> {
   const schema = toolInputSchemas[name];
   const validated = schema.safeParse(input);
   if (!validated.success) return secureError("INVALID_INPUT", validated.error.message.slice(0, 1500));
@@ -73,7 +73,7 @@ export async function dispatchTool(env: Env, name: ToolName, input: unknown, gra
   const stub = env.DEVICE_SESSIONS.get(env.DEVICE_SESSIONS.idFromName(deviceId));
   const result = await stub.fetch("https://device.internal/rpc", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name, input: data, grantId, actorName, operationId: crypto.randomUUID() }),
+    body: JSON.stringify({ name, input: data, grantId, oauthGrantId, actorName, operationId: crypto.randomUUID() }),
   });
   const body = await result.json() as Record<string, unknown>;
   if (name==='batch' && body.status==='completed' && body.data &&
@@ -104,7 +104,8 @@ function mcpResult(result: Record<string, unknown>, operation?: ToolName): CallT
 const visibleTools = listMcpTools();
 const toolsWithRemote = listMcpTools(true);
 
-export function makeMcpServer(env: Env, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">, ownerId?: string): Server {
+export function makeMcpServer(env: Env, grantId: string, actorName?: string, oauth?: Pick<OAuthHelpers,"listUserGrants">, ownerId?: string,
+  lookupOAuthGrant?:()=>Promise<string|undefined>): Server {
   // The SDK's public protocol handlers let aliases share tools/call without publishing a second catalog.
   const server = new Server({ name: 'deskbeacon', version: '0.1.0' }, { capabilities: { tools: {} } });
   const transfers = ownerId && env.REMOTE_TRANSFERS && r2Settings(env) ? env.REMOTE_TRANSFERS : undefined;
@@ -131,13 +132,16 @@ export function makeMcpServer(env: Env, grantId: string, actorName?: string, oau
     }
     const call = resolveMcpCall(params.name, input);
     if ('isError' in call) return mcpResult(call);
-    const result = await dispatchTool(env, call.operation, call.input, grantId, actorName, oauth);
+    const desktop=call.operation.startsWith('desktop_')||call.operation==='screen_capture';
+    const oauthGrantId=desktop&&lookupOAuthGrant?await lookupOAuthGrant():undefined;
+    if(desktop&&lookupOAuthGrant&&!oauthGrantId)return mcpResult(secureError('FORBIDDEN','Agent grant is no longer available'));
+    const result = await dispatchTool(env, call.operation, call.input, grantId, actorName, oauth, oauthGrantId);
     return mcpResult(result, call.operation);
   });
   return server;
 }
 
-export async function handleApiRequest(request: Request, env: Env, ctx: ApiCtx, oauth: Pick<OAuthHelpers, "lookupClient"|"listUserGrants">): Promise<Response> {
+export async function handleApiRequest(request: Request, env: Env, ctx: ApiCtx, oauth: Pick<OAuthHelpers, "lookupClient"|"listUserGrants"|"unwrapToken">): Promise<Response> {
   const pathname = new URL(request.url).pathname;
   const props = ctx.props;
   const scopes = ctx.auth?.scope ?? [];
@@ -145,7 +149,16 @@ export async function handleApiRequest(request: Request, env: Env, ctx: ApiCtx, 
     if (props?.kind !== "agent" || !scopes.includes(scopeAgent)) return Response.json({ error: "FORBIDDEN" }, { status: 403 });
     const grantId = props.grantId;
     const actorName = await resolveActorName(oauth, props.actorName, ctx.auth?.clientId);
-    const handler = createMcpHandler(() => makeMcpServer(env, grantId, actorName, oauth, props.ownerId), { legacy: "stateless" });
+    const lookupOAuthGrant=async()=>{
+      // The OAuth provider's management ID is different from the existing
+      // DeskBeacon grant ID in token props. Both are authenticated.
+      const token=ctx.auth?.token;
+      if(!token)return undefined;
+      const summary=await oauth.unwrapToken<GrantProps>(token);
+      const grant=summary?.grant.props;
+      return grant?.kind==='agent'&&grant.grantId===grantId?summary?.grantId:undefined;
+    };
+    const handler = createMcpHandler(() => makeMcpServer(env, grantId, actorName, oauth, props.ownerId,lookupOAuthGrant), { legacy: "stateless" });
     return handler.fetch(request);
   }
   if (pathname === "/device/connect") {
