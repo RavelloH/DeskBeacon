@@ -128,7 +128,7 @@ https://deskbeacon.your-account.workers.dev/mcp
 | `deskbeacon config proxy-auto true` | 自动发现系统代理 |
 | `deskbeacon config proxy-url http://127.0.0.1:7890` | 手动指定代理 |
 | `deskbeacon config proxy-url null` | 清除手动代理 |
-| `deskbeacon doctor` | 检查运行环境 |
+| `deskbeacon doctor [--json]` | 检查运行环境，可输出 JSON |
 | `deskbeacon service logs` | 查看客户端日志 |
 | `deskbeacon help` | 查看完整帮助 |
 
@@ -169,14 +169,16 @@ deskbeacon config desktop-cursor false
 
 ## 浏览器控制
 
-Agent 默认可通过 `browser` 操作已授权的设备。设备需要支持 Browser V1 的 Windows x64 DeskBeacon，以及已安装的 Edge 或 Chrome。运行 `deskbeacon doctor` 检查本机依赖。Agent 可用 `browser` 的 `status` 查询设备支持的浏览器模式，用 `help` 查询每个动作的参数。
+Agent 默认可通过 `browser` 操作已授权的设备。Windows x64 支持 Edge 和 Chrome。Linux x64 支持使用非 root 用户运行的独立无界面浏览器，需要为 DeskBeacon 运行时委派 cgroup v2 并安装相应浏览器。运行 `deskbeacon doctor` 检查本机依赖。Agent 可用 `browser` 的 `status` 查询设备支持的浏览器模式，用 `help` 查询每个动作的参数。
 
-- **使用独立浏览器**。调用 `launch`，可指定 `mode: "headless"` 或 `mode: "headed"`。默认使用临时资料。设置 `profile: "persistent"` 会为当前 Agent 授权保留专用资料，关闭浏览器再用相同渠道和资料模式启动时会复用登录态。
+- **使用独立浏览器**。调用 `launch`。Windows 可选 `mode: "headless"` 或 `mode: "headed"`。Linux 使用 `mode: "headless"`，安装 Chromium 时可选择 `channel: "chromium"`。默认使用临时资料。设置 `profile: "persistent"` 会为当前 Agent 授权保留专用资料，关闭浏览器再用相同渠道和资料模式启动时会复用登录态。
 - **连接正在使用的浏览器资料**。在目标资料中安装 [Playwright 官方扩展](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)，打开要共享的网站，再调用 `attach`。`channel` 可选 `msedge` 或 `chrome`，`profileDirectory` 默认是 `Default`。在扩展授权页选中要共享的标签或标签组，再点 **Allow**。一个连接可连续操作获批标签和 Agent 在其中新开的标签。重新附加时需要重新批准。共享资料沿用其中的账号状态，只应将它交给可信 Agent。
 
 `headed` 和 `attach` 需要设备端策略为 `headed_allowed`，并且 DeskBeacon 正在 Windows 交互会话中运行。每次页面操作都使用当前授权下的 `sessionId` 和 `tabId`。用 `snapshot` 获取当前页面的元素引用，然后用 `interact` 操作。导航、切换标签或页面变化后，先刷新快照再使用引用。
 
 使用 `detach` 断开扩展连接并保留原有浏览器标签，使用 `close` 关闭独立浏览器。设备端可用原有活动界面停止在途操作。若调用超时或中断，先确认页面状态，再决定是否重试已经提交的操作。
+
+在独立无界面会话的单个网页标签中，可用 `files` 的 `upload` 动作选择设备上的一个文件。先用 `snapshot` 找到文件输入控件，再提供它的 `ref` 和绝对路径。触发网页下载后，用 `list_downloads` 查找已完成的文件，再用 `save_download` 将选中的文件保存到指定路径。单文件上限为 32 MiB。关闭会话会清理暂存文件。
 
 ## 更新与排查
 

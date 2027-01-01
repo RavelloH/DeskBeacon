@@ -16,6 +16,7 @@ export const operationDescriptions: Record<ToolName, string> = {
   desktop_window: "Focus, move, resize, minimize, maximize, or restore a desktop window. Specify app or windowId.",
   desktop_session: "Create, inspect, list or end native desktop sessions owned by this OAuth Agent grant within the active daemon runtime. Use desktop session_list to find owned sessions. Another grant cannot end a session; sessions may close when the daemon restarts. Cursor overlays need device opt-in.",
   browser_status: "Inspect installed browser support without opening a browser.",
+  browser_files: "Select a local file for an explicit upload or list finished downloads in a single-tab dedicated headless session. Save a selected download to an absolute device path after size and hash verification. Existing browser profiles do not expose file operations.",
   browser_session: "Manage this Agent's browser sessions. Launch an independent browser with a temporary or persistent dedicated profile. Attach to a running browser profile through the official extension. Detach preserves the user's tabs.",
   browser_tabs: "List, create, select or close tabs in the current Agent's session. Close requires a verified tab in a browser-script-closable state.",
   browser_navigate: "Navigate an owned tab to an HTTP(S) page, reload it or move through its history. Navigation expires prior snapshot refs.",

@@ -27,7 +27,7 @@ import {normalizeDesktopMode,normalizeDesktopCursor} from './desktop/defaults.js
 import {isDesktopObservation} from './desktop/policy.js';
 import type {BrowserAdapter} from './browser/adapter.js';
 import { REMOTE_DOWNLOAD_CAPABILITY, type RemoteDownloadJob, type RemoteDownloadLease } from '@deskbeacon/protocol';
-import { BATCH_V2_CAPABILITY } from '@deskbeacon/protocol';
+import { BATCH_V2_CAPABILITY, BROWSER_FILES_CAPABILITY } from '@deskbeacon/protocol';
 import { RemoteDownloads } from './remote-download.js';
 import { DownloadError } from './remote-download-file.js';
 
@@ -604,7 +604,7 @@ export class ClientDaemon extends EventEmitter {
       if(this.handshakeTimer){clearTimeout(this.handshakeTimer);this.handshakeTimer=undefined;}
       if(this.disconnectTimer){clearTimeout(this.disconnectTimer);this.disconnectTimer=undefined;}
       this.send({type:'device.hello',payload:{deviceName:this.config.deviceName,platform:platform(),clientVersion:codeVersion(),protocolVersion:PROTOCOL_VERSION}});
-      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1',REMOTE_DOWNLOAD_CAPABILITY,BATCH_V2_CAPABILITY]}});
+      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1',REMOTE_DOWNLOAD_CAPABILITY,BATCH_V2_CAPABILITY,BROWSER_FILES_CAPABILITY]}});
       this.remoteDownloads.setConnected(true);
       if(this.ws?.readyState===WebSocket.OPEN){
         this.heartbeatSentAt=performance.now();

@@ -22,7 +22,7 @@ describe('Server static contract',()=>{
  });
  it('preserves core and Desktop operations and defines Browser operations',()=>{
   expect(TOOL_NAMES.filter(name=>!name.startsWith('browser_'))).toHaveLength(50);
-  expect(TOOL_NAMES.filter(name=>name.startsWith('browser_'))).toHaveLength(12);
+  expect(TOOL_NAMES.filter(name=>name.startsWith('browser_'))).toHaveLength(13);
   expect(TOOL_NAMES).toContain('batch');
   expect(TOOL_NAMES).toContain('fs_archive');
   expect(TOOL_NAMES).toContain('fs_read_many');

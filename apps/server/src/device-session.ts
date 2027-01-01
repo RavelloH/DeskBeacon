@@ -1,10 +1,10 @@
 ﻿import { DurableObject } from "cloudflare:workers";
 import { createPreview,previewFromEdges,LIMITS, PROTOCOL_VERSION, ProtocolMessageSchema, RemoteSecretFilter, redactRemoteSecrets, type ProtocolMessage } from "@deskbeacon/protocol";
 import type { Env, DeviceRecord } from "./env.js";
-import { BATCH_V2_CAPABILITY, REMOTE_DOWNLOAD_CAPABILITY, remoteDownloadCommand, remoteDownloadLease } from '@deskbeacon/protocol';
+import { BATCH_V2_CAPABILITY, BROWSER_FILES_CAPABILITY, REMOTE_DOWNLOAD_CAPABILITY, remoteDownloadCommand, remoteDownloadLease } from '@deskbeacon/protocol';
 import type { RemoteDownloadProgress } from '@deskbeacon/protocol';
 
-type DeviceAttachment = { epoch: number; deviceId?: string; ownerId?: string; browser?: boolean; remoteDownload?: boolean; batchV2?: boolean };
+type DeviceAttachment = { epoch: number; deviceId?: string; ownerId?: string; browser?: boolean; browserFiles?: boolean; remoteDownload?: boolean; batchV2?: boolean };
 type DownloadReply = { progress?: RemoteDownloadProgress | undefined; errorCode?: string | undefined };
 
 type Waiter = {
@@ -387,6 +387,8 @@ export class DeviceSession extends DurableObject<Env> {
     if(!socket)return failure("DEVICE_OFFLINE","Device disconnected",body.operationId);
     if(browser&&!(socket.deserializeAttachment() as {browser?:boolean}|null)?.browser)
       return failure("BROWSER_VERSION_REQUIRED","The connected Device Runtime does not advertise browser-v1",body.operationId);
+    if(body.name==='browser_files'&&!(socket.deserializeAttachment() as DeviceAttachment|null)?.browserFiles)
+      return failure('BROWSER_VERSION_REQUIRED','Update the Device Runtime to use browser file actions.',body.operationId);
     if(batchV2&&!(socket.deserializeAttachment() as DeviceAttachment|null)?.batchV2)
       return failure('BATCH_VERSION_REQUIRED','Update the Device Runtime to use Batch V2.',body.operationId);
     const opId=body.operationId;
@@ -501,7 +503,8 @@ export class DeviceSession extends DurableObject<Env> {
     if(msg.type==='device.capabilities'){
       const browser=msg.payload.capabilities.includes('browser-v1');
       const batchV2=msg.payload.capabilities.includes(BATCH_V2_CAPABILITY);
-      ws.serializeAttachment({...attachment,browser,batchV2,remoteDownload:msg.payload.capabilities.includes(REMOTE_DOWNLOAD_CAPABILITY)});
+      ws.serializeAttachment({...attachment,browser,batchV2,browserFiles:msg.payload.capabilities.includes(BROWSER_FILES_CAPABILITY),
+        remoteDownload:msg.payload.capabilities.includes(REMOTE_DOWNLOAD_CAPABILITY)});
       for(const notify of [...this.socketWaiters])notify(ws);
       if(browser&&attachment.browser===undefined)this.replayDispatches(ws,true);
       if(batchV2&&attachment.batchV2===undefined)this.replayDispatches(ws,false,true);

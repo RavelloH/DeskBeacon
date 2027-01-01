@@ -1,12 +1,13 @@
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { delimiter, dirname, join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Client,CallToolResult } from '@modelcontextprotocol/client';
 import type { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { resolveWindowsJobBinary,windowsJobArgs } from '../process.js';
+import { createLinuxBrowserGroup, linuxBrowserCgroup } from './linux-containment.js';
 
 const require=createRequire(import.meta.url);
 const version='0.0.88';
@@ -18,7 +19,7 @@ const requiredTools=[
   'browser_take_screenshot','browser_wait_for','browser_press_key',
 ];
 const envKeys=['SystemRoot','WINDIR','PATH','COMSPEC','USERPROFILE','USERNAME','LOCALAPPDATA','APPDATA',
-  'TEMP','TMP','ProgramFiles','ProgramFiles(x86)','ProgramW6432','HOMEDRIVE','HOMEPATH'];
+  'TEMP','TMP','TMPDIR','ProgramFiles','ProgramFiles(x86)','ProgramW6432','HOMEDRIVE','HOMEPATH'];
 
 export function browserError(code:string,message:string,delivered=false):Error{
  return Object.assign(new Error(code+': '+message),{code,partialResult:{
@@ -31,19 +32,32 @@ export function browserInterrupt(signal:AbortSignal,delivered=false):Error{
    browserError('BROWSER_CANCELLED','Browser operation cancelled',delivered);
 }
 export function probeProvider(){
- if(process.platform!=='win32'||process.arch!=='x64')return {available:false as const,code:'UNSUPPORTED_PLATFORM'};
+ if((process.platform!=='win32'&&process.platform!=='linux')||process.arch!=='x64')
+  return {available:false as const,code:'UNSUPPORTED_PLATFORM'};
+ if(process.platform==='linux'&&!linuxBrowserCgroup())
+  return {available:false as const,code:'BROWSER_LINUX_CONTAINMENT_UNAVAILABLE'};
  try{
   const pkg=require.resolve('@playwright/mcp/package.json');
   const cli=join(dirname(pkg),'cli.js');
   const installed=JSON.parse(readFileSync(pkg,'utf8')).version;
   if(installed!==version)return {available:false as const,code:'BROWSER_VERSION_REQUIRED',version:installed};
   require.resolve('@modelcontextprotocol/client/stdio');
-  resolveWindowsJobBinary();
+  if(process.platform==='win32')resolveWindowsJobBinary();
   if(existsSync(cli))return {available:true as const,version,cli};
  }catch{}
  return {available:false as const,code:'BROWSER_UNAVAILABLE'};
 }
 export function browserPath(channel:string):string|undefined{
+ if(process.platform==='linux'){
+  const names=channel==='msedge'?['microsoft-edge-stable','microsoft-edge']:
+   channel==='chrome'?['google-chrome-stable','google-chrome']:['chromium','chromium-browser'];
+  for(const directory of (process.env.PATH??'').split(delimiter).filter(path=>path.startsWith('/')))for(const name of names){
+   const path=join(directory,name);
+   try{accessSync(path,constants.X_OK);return path;}catch{}
+  }
+  return undefined;
+ }
+ if(channel==='chromium')return undefined;
  const relative=channel==='msedge'?join('Microsoft','Edge','Application','msedge.exe'):
    join('Google','Chrome','Application','chrome.exe');
  return [process.env['ProgramFiles(x86)'],process.env.ProgramFiles,process.env.LOCALAPPDATA]
@@ -90,7 +104,8 @@ export async function browserProfileRunning(channel:string,profileRoot:string|un
 
 export class BrowserProvider {
  private closing?:Promise<void>;
- private constructor(readonly client:Client,private readonly transport:StdioClientTransport,private readonly pid:number|null){}
+ private constructor(readonly client:Client,private readonly transport:StdioClientTransport,private readonly pid:number|null,
+  private readonly closeScope?:()=>Promise<void>){}
  static async start(cli:string,args:string[],cwd:string,signal:AbortSignal,onClose:()=>void){
   if(signal.aborted)throw browserInterrupt(signal);
   const [{Client},{StdioClientTransport}]=await Promise.all([
@@ -100,8 +115,12 @@ export class BrowserProvider {
     const value=process.env[key];
     return value===undefined?[]:[[key,value]];
   }));
+  const scope=process.platform==='linux'?await createLinuxBrowserGroup(process.execPath,[cli,...args]).catch(()=>{
+    throw browserError('BROWSER_LINUX_CONTAINMENT_UNAVAILABLE','The runtime cannot create a delegated browser cgroup');
+  }):undefined;
   const transport=new StdioClientTransport({
-    command:resolveWindowsJobBinary(),args:windowsJobArgs(process.execPath,[cli,...args],cwd),cwd,
+    command:scope?.command??resolveWindowsJobBinary(),
+    args:scope?.args??windowsJobArgs(process.execPath,[cli,...args],cwd),cwd,
     env,stderr:'ignore',maxBufferSize:6*1024*1024,
   });
   const client=new Client({name:'DeskBeacon',version:'0.3.1'});
@@ -116,9 +135,10 @@ export class BrowserProvider {
     if(requiredTools.some(tool=>!tools.has(tool)))
       throw browserError('BROWSER_VERSION_REQUIRED','Playwright MCP is missing required browser actions');
     if(signal.aborted)throw browserInterrupt(signal);
-    return new BrowserProvider(client,transport,transport.pid);
+    return new BrowserProvider(client,transport,transport.pid,scope?.close);
   }catch(error){
     await client.close().catch(()=>{});
+    if(scope)await scope.close().catch(()=>{throw browserError('BROWSER_CLEANUP_FAILED','Could not clear the delegated browser cgroup');});
     if(signal.aborted)throw browserInterrupt(signal);
     if((error as {code?:string}).code==='BROWSER_VERSION_REQUIRED')throw error;
     throw browserError('BROWSER_PROVIDER_UNAVAILABLE','Could not initialize the local Playwright MCP provider');
@@ -148,7 +168,7 @@ export class BrowserProvider {
  close():Promise<void>{
   return this.closing??=(async()=>{
     try{await this.client.close();}finally{
-      await this.transport.close();
+      try{await this.transport.close();}finally{await this.closeScope?.();}
       if(this.pid!==null){
         for(let attempt=0;attempt<30;attempt++){
           try{process.kill(this.pid,0);}catch(error){

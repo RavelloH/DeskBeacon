@@ -158,6 +158,13 @@ try{
    directory: baselineDirectory,
    gui: baselineGui,
   });
+ } else if (process.env.DESKBEACON_REMOTE_E2E === 'browser-files') {
+  const { runBrowserFilesE2e } = await import('./browser-files-e2e.mjs');
+  await runBrowserFilesE2e({
+   request: (...args) => mcp(agent.access_token, ...args),
+   secondAgent: (...args) => mcp(agentSingle.access_token, ...args),
+   deviceId: device.clientId, scratch,
+  });
  } else if (process.env.DESKBEACON_REMOTE_E2E === 'device-download') {
   const { runDeviceDownloadE2e } = await import('./remote-device-download-e2e.mjs');
   await runDeviceDownloadE2e({

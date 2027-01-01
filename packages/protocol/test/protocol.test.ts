@@ -11,13 +11,13 @@ import {
 
 describe('protocol schemas', () => {
   it('registers core, Desktop and Browser MCP operations', () => {
-    expect(Object.keys(toolInputSchemas)).toHaveLength(62);
+    expect(Object.keys(toolInputSchemas)).toHaveLength(63);
     for(const name of ['desktop_status','desktop_list','desktop_snapshot','desktop_find',
       'desktop_get','desktop_click','desktop_input','desktop_wait',
       'desktop_control','desktop_press','desktop_pointer','desktop_app','desktop_window','desktop_session'])
       expect(toolInputSchemas).toHaveProperty(name);
     for (const action of ['status','session','tabs','navigate','snapshot','find','read',
-      'interact','evaluate','wait','dialog','screenshot'])
+      'interact','evaluate','wait','dialog','screenshot','files'])
       expect(toolInputSchemas).toHaveProperty(`browser_${action}`);
   });
 

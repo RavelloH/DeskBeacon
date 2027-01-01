@@ -205,7 +205,7 @@ const usage=()=>{
   '',
   '维护工具',
   row('migrate [--no-tui]','迁移本地存储；--no-tui 使用非交互式进度'),
-  row('doctor','检查本地配置和运行状态'),
+  row('doctor [--json]','检查本地配置和运行状态'),
   row('update','检查 npm 最新版本；交互终端显示流程树和更新建议'),
   row('version, -v, --version','查看版本号'),
   row('help, -h, --help','显示此帮助'),
@@ -300,20 +300,35 @@ async function main(){
    console.log(JSON.stringify(status,null,2));return;
  }
  if(action==='doctor'){
-   console.log('DeskBeacon',pkg.version,'Node',process.version,'Platform',process.platform);
-   console.log('Configuration',existsSync(configPath)?'available':'missing');
-   if(existsSync(configPath)){const c=loadConfig();console.log('Server',c.url,'Device',c.deviceId);}
-   if(existsSync(configPath)){const {resolveProxy,redactProxy}=await import('./outbound-network.js');
-    const c=loadConfig();const p=await resolveProxy(c.url);
-    console.log('Proxy auto',String(c.proxyAuto===true),'Manual',redactProxy(c.proxyUrl??''));
-    console.log('Proxy route',p.source,redactProxy(p.proxy));}
-   const status=await currentRuntime();console.log('Runtime',status?.state??'stopped');
+   if(args.some(arg=>arg!=='--json'))throw Error('Usage: deskbeacon doctor [--json]');
+   const config=existsSync(configPath)?loadConfig():undefined;
+   const {resolveProxy,redactProxy}=await import('./outbound-network.js');
+   const route=config?await resolveProxy(config.url):undefined;
+   const proxy=config&&route?{auto:config.proxyAuto===true,manual:redactProxy(config.proxyUrl??''),
+     source:route.source,route:redactProxy(route.proxy)}:undefined;
+   const status=await currentRuntime();
+   const runtime=status?.state??'stopped';
    const {browserPath,probeProvider}=await import('./browser/provider.js');
    const browser=probeProvider();
-   if(browser.available){
-     const channels=['msedge','chrome'].filter(channel=>browserPath(channel));
-     console.log('Browser',browser.version,channels.length?channels.join(', '):'BROWSER_NOT_INSTALLED');
-   }else console.log('Browser',browser.code);
+   const channels=browser.available?['msedge','chrome','chromium'].filter(channel=>browserPath(channel)):[];
+   const installation={available:channels.length>0,version:browser.version??null,channels,
+     code:browser.available?(channels.length?null:'BROWSER_NOT_INSTALLED'):browser.code};
+   if(args.includes('--json')){
+     console.log(JSON.stringify({version:pkg.version,nodeVersion:process.version,platform:process.platform,
+       configuration:config?'available':'missing',...(config&&{server:config.url,deviceId:config.deviceId}),
+       ...(proxy&&{proxy}),runtime,browser:installation},null,2));
+     return;
+   }
+   console.log('DeskBeacon',pkg.version,'Node',process.version,'Platform',process.platform);
+   console.log('Configuration',config?'available':'missing');
+   if(config)console.log('Server',config.url,'Device',config.deviceId);
+   if(proxy){
+     console.log('Proxy auto',String(proxy.auto),'Manual',proxy.manual);
+     console.log('Proxy route',proxy.source,proxy.route);
+   }
+   console.log('Runtime',runtime);
+   if(browser.available)console.log('Browser',browser.version,channels.length?channels.join(', '):installation.code);
+   else console.log('Browser',browser.code);
    return;
  }
  if(action==='service'&&args[0]==='logs'){

@@ -119,6 +119,7 @@ const templates:Record<ToolName,Template>={
  desktop_window:{label:'窗口管理',action:i=>clean(i.action)+' · '+clean(i.app??i.windowId),result:r=>part(clean(r.data?.disposition?.delivery??'已执行'))},
  desktop_session:{label:'桌面会话',action:i=>clean(i.action)+' · 会话管理',result:r=>part(clean(r.data?.session_id??'已完成'))},
  browser_status:{label:'浏览器能力',action:()=> '检查浏览器可用性',result:r=>part(r.available===false?'不可用':'已检查')},
+ browser_files:{label:'浏览器文件',action:i=>clean(i.action),result:operationResult},
  browser_session:{label:'浏览器会话',action:i=>clean(i.action),result:operationResult},
  browser_tabs:{label:'浏览器标签页',action:i=>clean(i.action),result:r=>part(qty(r.tabs?.length,'个标签页'))},
  browser_navigate:{label:'网页导航',action:i=>clean(i.action),result:operationResult},

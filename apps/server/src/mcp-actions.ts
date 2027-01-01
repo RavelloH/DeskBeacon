@@ -166,6 +166,7 @@ export const domains = {
       wait: route('browser_wait','observe',{sessionId:'session-id',tabId:'tab-id',condition:'text',text:'Complete'}),
       dialog: route('browser_dialog','local state',{sessionId:'session-id',tabId:'tab-id',accept:false}),
       screenshot: route('browser_screenshot','observe',{sessionId:'session-id',tabId:'tab-id'}),
+      files: route('browser_files','mixed',{sessionId:'session-id',tabId:'tab-id',action:'list_downloads'}),
       detach: route('browser_session','local state',{sessionId:'session-id'},'detach'),
       close: route('browser_session','local state',{sessionId:'session-id'},'close'),
     },

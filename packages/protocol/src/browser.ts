@@ -4,7 +4,7 @@ const id = z.string().trim().min(1).max(128);
 const common = { deviceId:id, timeoutMs:z.number().int().min(100).max(150_000).optional() };
 const session = { ...common, sessionId:id };
 const page = { ...session, tabId:id };
-const channel = z.enum(['msedge','chrome']).default('msedge');
+const channel = z.enum(['msedge','chrome','chromium']).default('msedge');
 const url = z.string().max(8192).url().refine(value=>{
   try{
     const parsed=new URL(value);
@@ -13,6 +13,8 @@ const url = z.string().max(8192).url().refine(value=>{
 },{message:'Use an HTTP(S) URL without embedded credentials'});
 const ref = z.string().regex(/^br-[a-f0-9-]{36}$/i);
 const shortText = z.string().min(1).max(2048);
+const filePath = z.string().min(1).max(4096).refine(path => !/[\x00-\x1f]/.test(path));
+export const BROWSER_FILES_CAPABILITY = 'browser-files-v1';
 
 export const browserToolInputSchemas = {
   browser_status:z.object(common).strict(),
@@ -65,4 +67,10 @@ export const browserToolInputSchemas = {
   browser_screenshot:z.object({...page,format:z.enum(['png','jpeg']).default('jpeg'),
     maxWidth:z.number().int().min(240).max(1920).default(1280),
     maxHeight:z.number().int().min(160).max(1080).default(720)}).strict(),
+  browser_files:z.discriminatedUnion('action', [
+    z.strictObject({...page,action:z.literal('upload'),ref,path:filePath}),
+    z.strictObject({...page,action:z.literal('list_downloads')}),
+    z.strictObject({...page,action:z.literal('save_download'),downloadId:z.uuid(),targetPath:filePath,
+      overwrite:z.boolean().default(false),sha256:z.string().regex(/^[a-fA-F0-9]{64}$/).toLowerCase().optional()}),
+  ]),
 } as const;

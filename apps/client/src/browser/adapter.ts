@@ -1,5 +1,5 @@
 import { createHash,randomUUID } from 'node:crypto';
-import { mkdir,mkdtemp,readFile,realpath,rm,stat,unlink } from 'node:fs/promises';
+import { lstat,mkdir,mkdtemp,readFile,realpath,rm,stat,unlink } from 'node:fs/promises';
 import { isAbsolute,join,relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ForegroundPool } from '../foreground-pool.js';
@@ -7,6 +7,9 @@ import { ensurePrivateWindowsDirectory } from '../desktop/native-environment.js'
 import { desktopPolicy } from '../desktop/policy.js';
 import { browserError,browserInteractiveSession,browserInterrupt,browserPath,browserProfileRunning,BrowserProvider,probeProvider } from './provider.js';
 import { boundedText,browserTabLimit,jsonResult,section,tabsFromProvider,type ProviderTab } from './format.js';
+import { BrowserFiles } from './files.js';
+import { DownloadError } from '../remote-download-file.js';
+import { dataDir } from '../config-store.js';
 
 type Input=Record<string,any>;
 type Tab=ProviderTab&{id:string;owned:boolean;marked:boolean;scriptClosable:boolean};
@@ -15,6 +18,7 @@ type Session={
  profile:'ephemeral'|'persistent'|'existing';lease?:string;provider?:BrowserProvider;busy:ForegroundPool;
  closing?:Promise<void>;
  tabs:Tab[];refs:Map<string,{tabId:string;native:string}>;dialogTab?:string;idle?:NodeJS.Timeout;
+ files?:BrowserFiles;
 };
 const idleMs=10*60*1000;
 const imageBudget=138*1024;
@@ -30,6 +34,10 @@ function tabView(row:Tab){
   current:row.current,canClose:row.owned&&row.scriptClosable};
 }
 function webTab(url:string){return url==='about:blank'||/^https?:\/\//i.test(url);}
+function fileTab(s:Session,tab:Tab){
+ return s.mode==='headless'&&/^https?:\/\//i.test(tab.url)&&s.tabs.every(row=>row.id===tab.id||
+  /^(?:edge|chrome):\/\/downloads(?:-hub|\/all)?\/?$/i.test(row.url));
+}
 function samePage(a:ProviderTab,b:ProviderTab){return a.url===b.url&&a.title===b.title;}
 function sameTab(a:ProviderTab,b:ProviderTab){
  return a.index===b.index&&samePage(a,b);
@@ -41,6 +49,17 @@ function checkPolicy(mode:Session['mode'],mutates:boolean){
 }
 function tabResultUnknown(){
  return browserError('BROWSER_TAB_RESULT_UNVERIFIED','The browser tabs may have changed. Refresh the tab list before attempting another change.',true);
+}
+
+async function privateBrowserRoot(signal:AbortSignal){
+ if(process.platform==='win32')return ensurePrivateWindowsDirectory('browser',signal);
+ signal.throwIfAborted();
+ const root=join(await realpath(dataDir),'browser');
+ await mkdir(root,{mode:0o700}).catch(error=>{if(error.code!=='EEXIST')throw error;});
+ const info=await lstat(root);
+ if(!info.isDirectory()||info.isSymbolicLink()||(info.mode&0o077)!==0||info.uid!==process.getuid?.())
+  throw browserError('BROWSER_PROFILE_INVALID','The browser state directory must be private to the runtime user');
+ return root;
 }
 
 export class BrowserAdapter {
@@ -56,12 +75,13 @@ export class BrowserAdapter {
   if(tool==='browser_status'){
    const policy=desktopPolicy();
    const probe=probeProvider();
-   const channels=['msedge','chrome'].filter(channel=>probe.available&&browserPath(channel));
+   const channels=['msedge','chrome','chromium'].filter(channel=>probe.available&&browserPath(channel));
    const interactiveSession=channels.length>0&&await browserInteractiveSession(signal);
    return {available:probe.available&&channels.length>0,version:probe.version??null,channels,
     modes:!channels.length||policy.mode==='observe_only'?[]:policy.mode==='headed_allowed'&&interactiveSession?
       ['headless','headed','attached']:['headless'],
     interactiveSession,attachRequiresUserApproval:true,persistentDedicatedProfile:true,
+    fileActions:channels.length&&policy.mode!=='observe_only'?['dedicated-headless-single-tab']:[],
     ...(probe.available?(channels.length?{}:{code:'BROWSER_NOT_INSTALLED'}):{code:probe.code})};
   }
   if(tool==='browser_session'){
@@ -74,7 +94,8 @@ export class BrowserAdapter {
   const session=this.sessions.get(input.sessionId);
   if(!session||session.closing||session.grantId!==grantId)throw browserError('BROWSER_SESSION_NOT_FOUND','Browser session is unavailable to this Agent');
   if(!session.provider)throw browserError('BROWSER_APPROVAL_REQUIRED','The browser connection has not completed');
-  const mutation=pageMutations.has(tool)||(tool==='browser_tabs'&&input.action!=='list');
+  const mutation=pageMutations.has(tool)||(tool==='browser_tabs'&&input.action!=='list')||
+   (tool==='browser_files'&&input.action!=='list_downloads');
   const cancelPending=()=>session.busy.cancelPending(operationId);
   signal.addEventListener('abort',cancelPending,{once:true});
   try{
@@ -108,7 +129,7 @@ export class BrowserAdapter {
   if(lease&&[...this.sessions.values()].some(s=>s.lease===lease))
    throw browserError('BROWSER_PROFILE_BUSY','This Agent already has a session using the dedicated profile');
   const id=randomUUID();
-  const root=this.root??=await ensurePrivateWindowsDirectory('browser',signal);
+  const root=this.root??=await privateBrowserRoot(signal);
   const directory=await mkdtemp(join(root,'session-'));
   const s:Session={id,grantId,directory,channel:input.channel,mode:attached?'attached':input.mode,
    profile:attached?'existing':persistent?'persistent':'ephemeral',...(lease&&{lease}),
@@ -119,7 +140,7 @@ export class BrowserAdapter {
   }
   this.sessions.set(id,s);
   try{
-   const args=['--browser',input.channel,'--output-dir',directory,'--no-webmcp',
+   const args=['--browser',input.channel==='chromium'?'chrome':input.channel,'--output-dir',directory,'--no-webmcp',
     '--timeout-action','8000','--timeout-navigation','15000'];
    let profileRoot:string|undefined;
    if(attached){
@@ -134,7 +155,7 @@ export class BrowserAdapter {
      args.push('--cdp-endpoint',endpoint.href);
     }
    }else{
-    args.push('--executable-path',executable,'--sandbox');
+    args.push('--executable-path',executable,'--sandbox','--file-paths','absolute');
     if(input.mode==='headless')args.push('--headless');
     if(persistent){
      const saved=join(root,'profile-'+input.channel+'-'+profile);
@@ -189,6 +210,9 @@ export class BrowserAdapter {
  private async refresh(s:Session,signal:AbortSignal,updated?:{id:string;index:number}){
   const result=await s.provider!.call('browser_tabs',{action:'list'},signal);
   const rows=tabsFromProvider(result);
+  const existing=s.tabs.find(tab=>fileTab(s,tab));
+  if(existing&&rows.some(row=>row.current&&sameTab(existing,row)))
+   await (s.files??=new BrowserFiles(s.directory)).observe(existing.id,result);
   const modal=Boolean(section(result,/^Modal state$/));
   const previous=s.tabs.length===1?s.tabs[0]:undefined;
   // Playwright cannot read the page title while the active document has a modal.
@@ -244,6 +268,8 @@ export class BrowserAdapter {
    throw browserError('BROWSER_TAB_STALE','The tab document changed. Refresh the session tab list.');
   }
   tab.marked=true;
+  if(fileTab(s,tab))
+   await (s.files??=new BrowserFiles(s.directory)).observe(tab.id,check);
   tab.scriptClosable=closable;
   if(clearTitle)tab.title='';
  }
@@ -337,6 +363,8 @@ export class BrowserAdapter {
 
  private async takeSnapshot(s:Session,tab:Tab,input:Input,signal:AbortSignal){
   const snapshot=await s.provider!.call('browser_snapshot',{depth:input.depth??12},signal);
+  if(fileTab(s,tab))
+   await (s.files??=new BrowserFiles(s.directory)).observe(tab.id,snapshot);
   const body=section(snapshot,/^Snapshot(?: r\d+)?$/).replace(/^\x60{3}[^\n]*\n|\n\x60{3}$/g,'');
   if(!body)throw browserError('BROWSER_RESULT_INVALID','Playwright did not provide a page snapshot');
   s.refs.clear();
@@ -393,6 +421,7 @@ export class BrowserAdapter {
   }
   const tab=await this.select(s,input.tabId,signal);
   switch(tool){
+   case 'browser_files': return this.fileAction(s,tab,input,signal);
    case 'browser_snapshot': return this.takeSnapshot(s,tab,input,signal);
    case 'browser_find': {
     const snapshot=await this.takeSnapshot(s,tab,input,signal);
@@ -451,6 +480,8 @@ export class BrowserAdapter {
   checkPolicy(s.mode,true);
   s.refs.clear();
   const result=await provider.call(command,args,signal,true);
+  if(fileTab(s,tab))
+   await (s.files??=new BrowserFiles(s.directory)).observe(tab.id,result);
   const dialogPending=Boolean(section(result,/^Modal state$/));
   if(dialogPending)s.dialogTab=tab.id;
   let tabs:ReturnType<typeof tabView>[]|undefined;
@@ -460,6 +491,44 @@ export class BrowserAdapter {
   return {tabId:tab.id,...boundedText(JSON.stringify(jsonResult(result)),input.maxChars??2000),
    ...(tabs&&{tabs}),...(dialogPending&&{dialogPending:true}),
    disposition:{delivery:'delivered_unverified',retry:'unsafe'}};
+ }
+
+ private async fileAction(s:Session,tab:Tab,input:Input,signal:AbortSignal){
+  if(!fileTab(s,tab)||(input.action==='upload'&&s.tabs.length!==1))
+   throw browserError('BROWSER_FILE_MODE_UNAVAILABLE','Use a single HTTP(S) tab in a dedicated headless session');
+  const files=s.files??=new BrowserFiles(s.directory);
+  const provider=s.provider!;
+  try{
+   if(input.action==='list_downloads'){
+    const result=await provider.call('browser_snapshot',{depth:1},signal);
+    await files.observe(tab.id,result);
+    return files.list(tab.id);
+   }
+   if(input.action==='save_download'){
+    checkPolicy(s.mode,true);
+    return await files.save(tab.id,input.downloadId,input.targetPath,input.overwrite,input.sha256,signal);
+   }
+   const target=this.ownedRef(s,tab,input.ref);
+   const file=await files.prepareUpload(input.path,signal);
+   const current=await this.select(s,tab.id,signal);
+   if(s.tabs.length!==1||current.url!==tab.url)
+    throw browserError('BROWSER_TAB_STALE','The upload target changed');
+   checkPolicy(s.mode,true);
+   s.refs.clear();
+   const chooser=await provider.call('browser_click',{target},signal,true);
+   if(!/File chooser/i.test(section(chooser,/^Modal state$/)))
+    throw browserError('BROWSER_FILE_CHOOSER_UNAVAILABLE','The selected control did not open a file chooser',true);
+   checkPolicy(s.mode,true);
+   await provider.call('browser_file_upload',{paths:[file.stagedPath]},signal,true);
+   return { tabId:tab.id, sizeBytes:file.sizeBytes, sha256:file.sha256,
+    disposition:{delivery:'delivered_unverified',retry:'unsafe'} };
+  }catch(error){
+   if(error instanceof DownloadError)
+    throw browserError(error.code,'The device could not access the selected file or destination');
+   if(signal.aborted)throw browserInterrupt(signal,input.action==='upload');
+   if(typeof (error as {code?:string}).code==='string' && (error as {code:string}).code.startsWith('BROWSER_'))throw error;
+   throw browserError('BROWSER_FILE_UNAVAILABLE','The device could not access the selected file or destination');
+  }
  }
 
  private async screenshot(s:Session,input:Input,signal:AbortSignal){

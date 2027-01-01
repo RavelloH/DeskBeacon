@@ -27,6 +27,7 @@ export function localTarget(path: string) {
 }
 
 type Info = NonNullable<Awaited<ReturnType<typeof fileInfo>>>;
+type FileDestination = Pick<RemoteDownloadJob, 'targetPath' | 'overwrite' | 'sizeBytes'>;
 export function fileInfo(path: string) {
   return lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return undefined;
@@ -66,7 +67,7 @@ export async function checkSpace(target: string, remainingBytes: number) {
   if (BigInt(remainingBytes) > info.bsize * info.bavail) throw new DownloadError('DOWNLOAD_DISK_FULL');
 }
 
-export async function createStage(job: RemoteDownloadJob): Promise<StagingFile> {
+export async function createStage(job: FileDestination): Promise<StagingFile> {
   const parentId = await checkParent(job.targetPath);
   await checkTarget(job.targetPath, job.overwrite);
   await checkSpace(job.targetPath, job.sizeBytes);
@@ -85,7 +86,7 @@ export async function createStage(job: RemoteDownloadJob): Promise<StagingFile> 
   }
 }
 
-async function checkStage(job: RemoteDownloadJob, stage: StagingFile) {
+async function checkStage(job: FileDestination, stage: StagingFile) {
   if (dirname(stage.directory) !== dirname(job.targetPath) || !basename(stage.directory).startsWith('.deskbeacon-download-'))
     throw new DownloadError('DOWNLOAD_PATH_UNSAFE');
   await checkParent(job.targetPath, stage.parentId);
@@ -96,7 +97,7 @@ async function checkStage(job: RemoteDownloadJob, stage: StagingFile) {
   return info;
 }
 
-export async function openStage(job: RemoteDownloadJob, stage: StagingFile) {
+export async function openStage(job: FileDestination, stage: StagingFile) {
   if (!(await checkStage(job, stage))) throw new DownloadError('DOWNLOAD_PARTIAL_MISSING');
   const file = await open(partialPath(stage), 'r+');
   if (identity(await file.stat({ bigint: true })) === stage.fileId) return file;
@@ -128,7 +129,7 @@ export async function digestStage(file: FileHandle, signal: AbortSignal, hashes:
   return hash.digest('hex');
 }
 
-export async function publishStage(job: RemoteDownloadJob, stage: StagingFile) {
+export async function publishStage(job: FileDestination, stage: StagingFile) {
   await checkStage(job, stage);
   await checkTarget(job.targetPath, job.overwrite);
   if (job.overwrite) await rename(partialPath(stage), job.targetPath);
@@ -144,7 +145,7 @@ export async function alreadyPublished(job: RemoteDownloadJob, stage: StagingFil
   return hash.digest('hex') === digest;
 }
 
-export async function removeStage(job: RemoteDownloadJob, stage: StagingFile) {
+export async function removeStage(job: FileDestination, stage: StagingFile) {
   if (await checkStage(job, stage)) await unlink(partialPath(stage));
   await rmdir(stage.directory);
 }
