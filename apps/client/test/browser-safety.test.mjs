@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ForegroundPool } from '../dist/foreground-pool.js';
@@ -10,12 +10,48 @@ process.env.DESKBEACON_DATA_DIR=data;
 const { BrowserAdapter }=await import('../dist/browser/adapter.js');
 const { BrowserProvider }=await import('../dist/browser/provider.js');
 const { saveConfig }=await import('../dist/config-store.js');
+const { loadBrowserTrust, removeBrowserTrust, saveBrowserTrust, trustSubject, trustTarget }=await import('../dist/browser/trust.js');
 after(()=>rmSync(data,{recursive:true,force:true}));
 
 const tab={id:'owned-tab',index:0,current:true,title:'Fixture',url:'https://browser.test/',marked:true,owned:true,scriptClosable:true};
 const tabsResult=tabs=>({content:[{type:'text',text:'### Result\n'+tabs.map(row=>
   `- ${row.index}:${row.current?' (current)':''} [${row.title}](${row.url})`).join('\n')}]});
 const result=value=>({content:[{type:'text',text:'### Result\n'+JSON.stringify(value)}]});
+
+test('a Windows trust record is protected and bound to its exact Agent and profile', {skip:process.platform!=='win32'}, async t=>{
+  const root=join(data,'synthetic-profile-root');
+  mkdirSync(join(root,'Default'),{recursive:true});
+  process.env.DESKBEACON_BROWSER_USER_DATA_DIR=root;
+  t.after(()=>delete process.env.DESKBEACON_BROWSER_USER_DATA_DIR);
+  const subject=trustSubject('https://worker.test','device','first-grant');
+  const target=trustTarget(subject,'msedge','Default');
+  assert.notEqual(subject,trustSubject('https://another.test','device','first-grant'));
+  const wrongGrant=trustTarget(trustSubject('https://worker.test','device','other-grant'),'msedge','Default');
+  const token='fixture-plaintext-must-not-be-persisted';
+  const signal=AbortSignal.timeout(20000);
+  await saveBrowserTrust(target,token);
+  const vault=join(data,'browser-trust');
+  const [sealed]=readdirSync(vault);
+  assert.ok(sealed.endsWith('.dpapi'));
+  assert.ok(!readFileSync(join(vault,sealed)).includes(token));
+  const loaded=await loadBrowserTrust(target,signal);
+  assert.equal(loaded.token,token);
+  await assert.rejects(loadBrowserTrust(wrongGrant,signal),/BROWSER_TRUST_NOT_CONFIGURED/);
+  renameSync(join(root,'Default'),join(root,'original'));
+  mkdirSync(join(root,'Default'));
+  await assert.rejects(loadBrowserTrust(target,signal),/BROWSER_TRUST_PROFILE_INVALID/);
+  const monitored=Promise.withResolvers();
+  const stop=loaded.monitor(monitored.resolve);
+  t.after(stop);
+  assert.equal(await removeBrowserTrust(target),true);
+  let timer;
+  try{
+    await Promise.race([monitored.promise,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('Trust revocation watch did not fire')),4000);
+    })]);
+  }finally{clearTimeout(timer);}
+  assert.equal(loaded.current(),false);
+});
 
 function policy(desktopMode){
   saveConfig({url:'https://worker.test',deviceId:'device',clientId:'fixture',deviceName:'fixture',

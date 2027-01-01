@@ -15,6 +15,7 @@ const ref = z.string().regex(/^br-[a-f0-9-]{36}$/i);
 const shortText = z.string().min(1).max(2048);
 const filePath = z.string().min(1).max(4096).refine(path => !/[\x00-\x1f]/.test(path));
 export const BROWSER_FILES_CAPABILITY = 'browser-files-v1';
+export const BROWSER_TRUST_CAPABILITY = 'browser-trust-v1';
 
 export const browserToolInputSchemas = {
   browser_status:z.object(common).strict(),
@@ -22,7 +23,8 @@ export const browserToolInputSchemas = {
     z.object({...common,action:z.literal('launch'),channel,mode:z.enum(['headless','headed']).default('headless'),
       profile:z.enum(['ephemeral','persistent']).default('ephemeral')}).strict(),
     z.object({...common,action:z.literal('attach'),channel,
-      profileDirectory:z.string().regex(/^(Default|Profile [1-9]\d{0,5})$/).default('Default')}).strict(),
+      profileDirectory:z.string().regex(/^(Default|Profile [1-9]\d{0,5})$/).default('Default'),
+      approval:z.enum(['manual','trusted']).optional()}).strict(),
     z.object({...common,action:z.literal('list')}).strict(),
     z.object({...session,action:z.literal('detach')}).strict(),
     z.object({...session,action:z.literal('close')}).strict(),

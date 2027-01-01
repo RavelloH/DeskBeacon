@@ -8,6 +8,7 @@ import {localSecret,solveCap} from './cap-e2e-helper.mjs';
 const base = process.env.DESKBEACON_E2E_URL ?? 'http://127.0.0.1:8787';
 const baselineDirectory = process.env.DESKBEACON_BASELINE_DIR;
 const baselineGui = process.env.DESKBEACON_BASELINE_GUI === '1';
+const trustFixture = process.env.DESKBEACON_REMOTE_E2E === 'browser-trust';
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) {
  throw Error('OAuth E2E requires a loopback Worker URL');
 }
@@ -143,7 +144,7 @@ const config = {
  accessToken: device.access_token, refreshToken: device.refresh_token,
  accessTokenExpiresAt: Date.now() + device.expires_in * 1000,
 };
-saveConfig({ ...config, desktopMode: baselineGui ? 'headed_allowed' : 'headless_only', desktopCursor: false });
+saveConfig({ ...config, desktopMode: baselineGui || trustFixture ? 'headed_allowed' : 'headless_only', desktopCursor: false });
 let daemon = new ClientDaemon(config);
 try{
  await daemon.connect();
@@ -157,6 +158,20 @@ try{
    deviceId: device.clientId,
    directory: baselineDirectory,
    gui: baselineGui,
+  });
+ } else if (trustFixture) {
+  const { runBrowserTrustE2e } = await import('./browser-trust-e2e.mjs');
+  await runBrowserTrustE2e({
+   base, request: (...args) => mcp(agent.access_token, ...args),
+   secondAgent: (...args) => mcp(agentSingle.access_token, ...args), secondClientId: agentSingle.clientId,
+   deviceId: device.clientId,
+   restart: async () => {
+    await daemon.shutdown();
+    daemon = new ClientDaemon(config);
+    await daemon.connect();
+    for(let i=0;i<70&&(await daemon.status()).state!=='connected';i++)await new Promise(r=>setTimeout(r,100));
+    assert.equal((await daemon.status()).state,'connected');
+   },
   });
  } else if (process.env.DESKBEACON_REMOTE_E2E === 'browser-files') {
   const { runBrowserFilesE2e } = await import('./browser-files-e2e.mjs');

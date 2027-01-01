@@ -206,6 +206,7 @@ const usage=()=>{
   '维护工具',
   row('migrate [--no-tui]','迁移本地存储；--no-tui 使用非交互式进度'),
   row('doctor [--json]','检查本地配置和运行状态'),
+  row('browser trust <set|revoke> <trustSubject> [渠道] [资料目录]','管理当前设备的浏览器受信重连'),
   row('update','检查 npm 最新版本；交互终端显示流程树和更新建议'),
   row('version, -v, --version','查看版本号'),
   row('help, -h, --help','显示此帮助'),
@@ -281,6 +282,10 @@ async function main(){
    const {runConfigCli}=await import('./config-cli.js');
    console.log(await runConfigCli(args));
    await closeLogs();return;
+ }
+ if(action==='browser'){
+   const {runBrowserTrustCli}=await import('./browser/trust-cli.js');
+   console.log(await runBrowserTrustCli(args));return;
  }
  if(action==='setup'){
    const index=args.indexOf('--url');

@@ -10,6 +10,7 @@ import { boundedText,browserTabLimit,jsonResult,section,tabsFromProvider,type Pr
 import { BrowserFiles } from './files.js';
 import { DownloadError } from '../remote-download-file.js';
 import { dataDir } from '../config-store.js';
+import { loadBrowserTrust, trustSubject, trustTarget } from './trust.js';
 
 type Input=Record<string,any>;
 type Tab=ProviderTab&{id:string;owned:boolean;marked:boolean;scriptClosable:boolean};
@@ -19,6 +20,7 @@ type Session={
  closing?:Promise<void>;
  tabs:Tab[];refs:Map<string,{tabId:string;native:string}>;dialogTab?:string;idle?:NodeJS.Timeout;
  files?:BrowserFiles;
+ trust?:{current:()=>boolean; stop:()=>void; controller:AbortController};
 };
 const idleMs=10*60*1000;
 const imageBudget=138*1024;
@@ -26,7 +28,8 @@ const pageMutations=new Set(['browser_navigate','browser_interact','browser_eval
 
 function sessionView(s:Session){
  return {sessionId:s.id,mode:s.mode,channel:s.channel,profile:s.profile,
-  state:s.provider?'ready':s.mode==='attached'?'awaiting_user_approval':'starting'};
+  ...(s.mode==='attached'&&{approval:s.trust?'trusted':'manual'}),
+  state:s.provider?'ready':s.mode==='attached'&&!s.trust?'awaiting_user_approval':'starting'};
 }
 function tabView(row:Tab){
  return {tabId:row.id,title:boundedText(row.title.replace(/[\u0000-\u001f]/g,' '),512).text,
@@ -65,27 +68,35 @@ async function privateBrowserRoot(signal:AbortSignal){
 export class BrowserAdapter {
  private readonly sessions=new Map<string,Session>();
  private root?:string;
+ constructor(private readonly device?:{origin:string;deviceId:string}){}
+
+ private subject(grantId:string){
+  return this.device&&trustSubject(this.device.origin,this.device.deviceId,grantId);
+ }
 
  async execute(tool:string,input:Input,grantId:string,operationId:string,cancel:AbortSignal){
-  const defaultTimeout=input.action==='attach'?140000:
+  const defaultTimeout=input.action==='attach'?(input.approval==='trusted'?25000:140000):
    tool==='browser_wait'&&input.condition==='delay'?Math.max(20000,input.milliseconds+5000):20000;
   const timeout=AbortSignal.timeout(input.timeoutMs??defaultTimeout);
-  const signal=AbortSignal.any([cancel,timeout]);
+  let signal=AbortSignal.any([cancel,timeout]);
   if(signal.aborted)throw browserInterrupt(signal);
   if(tool==='browser_status'){
    const policy=desktopPolicy();
    const probe=probeProvider();
    const channels=['msedge','chrome','chromium'].filter(channel=>probe.available&&browserPath(channel));
    const interactiveSession=channels.length>0&&await browserInteractiveSession(signal);
+   const subject=interactiveSession&&policy.mode==='headed_allowed'?this.subject(grantId):undefined;
    return {available:probe.available&&channels.length>0,version:probe.version??null,channels,
     modes:!channels.length||policy.mode==='observe_only'?[]:policy.mode==='headed_allowed'&&interactiveSession?
       ['headless','headed','attached']:['headless'],
     interactiveSession,attachRequiresUserApproval:true,persistentDedicatedProfile:true,
+    ...(subject&&{trustedAttachSupported:true,trustSubject:subject}),
     fileActions:channels.length&&policy.mode!=='observe_only'?['dedicated-headless-single-tab']:[],
     ...(probe.available?(channels.length?{}:{code:'BROWSER_NOT_INSTALLED'}):{code:probe.code})};
   }
   if(tool==='browser_session'){
-   if(input.action==='list')return {sessions:[...this.sessions.values()].filter(s=>s.grantId===grantId&&!s.closing).map(sessionView)};
+   if(input.action==='list')return {sessions:[...this.sessions.values()]
+    .filter(s=>s.grantId===grantId&&!s.closing&&!s.trust?.controller.signal.aborted).map(sessionView)};
    if(input.action==='launch'||input.action==='attach'){
     checkPolicy(input.action==='attach'?'attached':input.mode,true);
     return this.start(input,grantId,signal);
@@ -94,6 +105,7 @@ export class BrowserAdapter {
   const session=this.sessions.get(input.sessionId);
   if(!session||session.closing||session.grantId!==grantId)throw browserError('BROWSER_SESSION_NOT_FOUND','Browser session is unavailable to this Agent');
   if(!session.provider)throw browserError('BROWSER_APPROVAL_REQUIRED','The browser connection has not completed');
+  if(session.trust)signal=AbortSignal.any([signal,session.trust.controller.signal]);
   const mutation=pageMutations.has(tool)||(tool==='browser_tabs'&&input.action!=='list')||
    (tool==='browser_files'&&input.action!=='list_downloads');
   const cancelPending=()=>session.busy.cancelPending(operationId);
@@ -103,6 +115,7 @@ export class BrowserAdapter {
     if(signal.aborted)throw browserInterrupt(signal);
     if(session.closing)throw browserError('BROWSER_SESSION_NOT_FOUND','Browser session has closed');
     if(tool!=='browser_session')checkPolicy(session.mode,mutation);
+    await this.checkTrust(session);
     if(session.idle)clearTimeout(session.idle);
     try{
      return await this.executeInSession(session,tool,input,signal);
@@ -121,13 +134,15 @@ export class BrowserAdapter {
   if(!executable)throw browserError('BROWSER_NOT_INSTALLED','The requested browser is not installed');
   if(this.sessions.size>=8)throw browserError('BROWSER_SESSION_LIMIT','Close an existing session before launching another');
   const attached=input.action==='attach';
+  const trusted=attached&&input.approval==='trusted';
   if((attached||input.mode==='headed')&&!await browserInteractiveSession(signal))
    throw browserError('BROWSER_GUI_UNAVAILABLE','This Runtime has no interactive Windows browser session');
   const persistent=!attached&&input.profile==='persistent';
   const profile=persistent?createHash('sha256').update(grantId).digest('hex'):undefined;
-  const lease=persistent?input.channel+':'+profile:undefined;
+  const lease=trusted?JSON.stringify(['trusted',grantId,input.channel,input.profileDirectory]):
+   persistent?input.channel+':'+profile:undefined;
   if(lease&&[...this.sessions.values()].some(s=>s.lease===lease))
-   throw browserError('BROWSER_PROFILE_BUSY','This Agent already has a session using the dedicated profile');
+   throw browserError('BROWSER_PROFILE_BUSY','This Agent already has a connection using the selected profile');
   const id=randomUUID();
   const root=this.root??=await privateBrowserRoot(signal);
   const directory=await mkdtemp(join(root,'session-'));
@@ -142,15 +157,29 @@ export class BrowserAdapter {
   try{
    const args=['--browser',input.channel==='chromium'?'chrome':input.channel,'--output-dir',directory,'--no-webmcp',
     '--timeout-action','8000','--timeout-navigation','15000'];
-   let profileRoot:string|undefined;
+   let profileRoot:string|undefined, extensionToken:string|undefined;
    if(attached){
     args.push('--extension','--background','--profile-dir-name',input.profileDirectory,
-     '--session-name','DeskBeacon '+id.slice(0,8),'--cdp-timeout',String(input.timeoutMs??135000));
+     '--session-name','DeskBeacon '+id,'--cdp-timeout',String(trusted?Math.min(input.timeoutMs??12000,12000):input.timeoutMs??135000));
     const localProfileRoot=process.env.DESKBEACON_BROWSER_USER_DATA_DIR;
-    if(localProfileRoot){
+    if(trusted){
+     const target=trustTarget(this.subject(grantId),input.channel,input.profileDirectory);
+     const credential=await loadBrowserTrust(target,signal);
+     const controller=new AbortController();
+     const stop=credential.monitor(()=>{
+      controller.abort();
+      if(s.provider)void this.close(s).catch(()=>{});
+     });
+     s.trust={controller,stop,current:credential.current};
+     signal=AbortSignal.any([signal,controller.signal]);
+     profileRoot=credential.profileRoot;
+     extensionToken=credential.token;
+    }else if(localProfileRoot){
      if(!isAbsolute(localProfileRoot))throw browserError('BROWSER_PROFILE_INVALID','The local browser profile root must be absolute');
-     const endpoint=new URL('extension://'+input.channel+'/'+input.profileDirectory);
      profileRoot=await realpath(localProfileRoot);
+    }
+    if(profileRoot){
+     const endpoint=new URL('extension://'+input.channel+'/'+input.profileDirectory);
      endpoint.searchParams.set('userDataDir',profileRoot);
      args.push('--cdp-endpoint',endpoint.href);
     }
@@ -167,18 +196,31 @@ export class BrowserAdapter {
    if(attached&&!await browserProfileRunning(input.channel,profileRoot,signal))
     throw browserError('BROWSER_PROFILE_NOT_RUNNING','Open the selected browser profile on this device before attaching');
    checkPolicy(s.mode,true);
-   s.provider=await BrowserProvider.start(probe.cli,args,directory,signal,()=>{
-    if(s.provider)void this.close(s).catch(()=>{});
-   });
+   try{
+    s.provider=await BrowserProvider.start(probe.cli,args,directory,signal,()=>{
+     if(s.provider)void this.close(s).catch(()=>{});
+    },extensionToken);
+   }finally{extensionToken=undefined;}
    if(attached&&!await browserProfileRunning(input.channel,profileRoot,signal))
     throw browserError('BROWSER_PROFILE_NOT_RUNNING','The selected browser profile closed before attachment');
    await this.refresh(s,signal);
-   if(attached&&!s.tabs.some(tab=>/^https?:\/\//i.test(tab.url)))
+   if(trusted){
+    const [blank]=s.tabs;
+    if(s.tabs.length!==1||!blank?.current||blank.url!=='about:blank')
+     throw browserError('BROWSER_TRUST_SCOPE_CHANGED','Trusted attachment must start with one new blank tab');
+    await this.markDocument(s,blank,signal);
+    blank.owned=true;
+    await this.checkTrust(s);
+   }else if(attached&&!s.tabs.some(tab=>/^https?:\/\//i.test(tab.url)))
     throw browserError('BROWSER_APPROVAL_REQUIRED','Approve an existing HTTP(S) tab in the Playwright extension');
    this.touch(s);
    return {...sessionView(s),tabs:s.tabs.map(tabView)};
   }catch(error){
    await this.close(s);
+   if(s.trust?.controller.signal.aborted)
+    throw browserError('BROWSER_TRUST_REVOKED','Local browser trust was revoked or replaced');
+   if(trusted&&['BROWSER_APPROVAL_REQUIRED','BROWSER_ACTION_FAILED'].includes((error as {code?:string}).code??''))
+    throw browserError('BROWSER_TRUST_CONNECT_FAILED','The extension did not accept the trusted connection. Check the local token and profile.');
    throw error;
   }
  }
@@ -198,6 +240,7 @@ export class BrowserAdapter {
  private close(s:Session){
   return s.closing??=Promise.resolve().then(async()=>{
    if(s.idle)clearTimeout(s.idle);
+   s.trust?.stop();
    await s.provider?.close();
    await this.removeDirectory(s.directory);
   }).finally(()=>{this.sessions.delete(s.id);});
@@ -207,9 +250,25 @@ export class BrowserAdapter {
   await Promise.all(selected.map(s=>this.close(s)));
  }
 
- private async refresh(s:Session,signal:AbortSignal,updated?:{id:string;index:number}){
+ private async checkTrust(s:Session){
+  if(!s.trust||s.trust.current()&&!s.trust.controller.signal.aborted)return;
+  s.trust.controller.abort();
+  await this.close(s);
+  throw browserError('BROWSER_TRUST_REVOKED','Local browser trust was revoked or replaced');
+ }
+
+ private async refresh(s:Session,signal:AbortSignal,updated?:{id:string;index:number},scopedChange=false){
+  await this.checkTrust(s);
   const result=await s.provider!.call('browser_tabs',{action:'list'},signal);
   const rows=tabsFromProvider(result);
+  if(s.trust&&s.tabs.length&&!scopedChange&&
+     (rows.length!==s.tabs.length||!rows.every(row=>{
+      const old=s.tabs[row.index];
+      return old&&(sameTab(old,row)||updated?.index===row.index&&old.id===updated.id);
+     }))){
+   await this.close(s);
+   throw browserError('BROWSER_TRUST_SCOPE_CHANGED','An unverified tab change ended the trusted session');
+  }
   const existing=s.tabs.find(tab=>fileTab(s,tab));
   if(existing&&rows.some(row=>row.current&&sameTab(existing,row)))
    await (s.files??=new BrowserFiles(s.directory)).observe(existing.id,result);
@@ -278,6 +337,7 @@ export class BrowserAdapter {
   const tab=await this.select(s,tabId,signal,s.mode==='attached');
   checkPolicy(s.mode,true);
   const expected=s.tabs.filter(row=>row.id!==tab.id);
+  if(s.trust&&!expected.length)throw browserError('BROWSER_TAB_CLOSE_UNAVAILABLE','Detach to end a trusted session with one tab');
   const key=JSON.stringify('DeskBeacon:'+s.id), value=JSON.stringify(tab.id);
   // Verify ownership inside the exact document that schedules the close. The provider's
   // current tab and numeric indexes can change as other tabs are opened or closed.
@@ -292,12 +352,15 @@ export class BrowserAdapter {
    const deadline=Date.now()+2000;
    do{
     await sleep(150,undefined,{signal});
-    const tabs=await this.refresh(s,signal);
+    const tabs=await this.refresh(s,signal,undefined,true);
     if(expected.length===0&&tabs.length===1&&tabs[0]!.url==='about:blank'&&tab.url!=='about:blank')return tabs;
     if(tabs.length===expected.length&&expected.every((row,index)=>samePage(row,tabs[index]!)))return tabs;
    }while(Date.now()<deadline);
    throw tabResultUnknown();
-  }catch{throw tabResultUnknown();}
+  }catch{
+   if(s.trust)await this.close(s);
+   throw tabResultUnknown();
+  }
  }
 
  private async newTab(s:Session,input:Input,signal:AbortSignal){
@@ -318,7 +381,7 @@ export class BrowserAdapter {
   try{
    const deadline=Date.now()+2500;
    do{
-    const tabs=await this.refresh(s,signal);
+    const tabs=await this.refresh(s,signal,undefined,true);
     const created=tabs[before.length];
     if(!created?.current||created.url!=='about:blank'||tabs.length!==before.length+1||
      !before.every((row,index)=>sameTab(row,tabs[index]!)))throw tabResultUnknown();
@@ -331,7 +394,10 @@ export class BrowserAdapter {
     await sleep(125,undefined,{signal});
    }while(Date.now()<deadline);
    throw tabResultUnknown();
-  }catch{throw tabResultUnknown();}
+  }catch{
+   if(s.trust)await this.close(s);
+   throw tabResultUnknown();
+  }
  }
 
  private async navigateNewTab(s:Session,tab:Tab,url:string,signal:AbortSignal){
@@ -348,7 +414,7 @@ export class BrowserAdapter {
   const deadline=Date.now()+15000;
   do{
    await sleep(150,undefined,{signal});
-   const tabs=await this.refresh(s,signal);
+   const tabs=await this.refresh(s,signal,s.trust?{id:tab.id,index:tab.index}:undefined);
    const current=tabs.find(row=>row.current&&row.index===tab.index);
    if(!current)throw tabResultUnknown();
    if(/^https?:\/\//i.test(current.url)){
@@ -447,6 +513,15 @@ export class BrowserAdapter {
 
  private async mutate(s:Session,tab:Tab,tool:string,input:Input,signal:AbortSignal){
   const provider=s.provider!;
+  if(s.trust&&tool==='browser_navigate'&&input.action==='goto'&&tab.url==='about:blank'){
+   try{
+    const tabs=await this.navigateNewTab(s,tab,input.url,signal);
+    return {tabId:tab.id,tabs:tabs.map(tabView),disposition:{delivery:'delivered_unverified',retry:'unsafe'}};
+   }catch(error){
+    await this.close(s);
+    throw error;
+   }
+  }
   let args:Record<string,unknown>={};
   let command:string;
   if(tool==='browser_navigate'){

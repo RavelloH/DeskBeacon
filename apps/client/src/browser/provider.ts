@@ -8,6 +8,7 @@ import type { Client,CallToolResult } from '@modelcontextprotocol/client';
 import type { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { resolveWindowsJobBinary,windowsJobArgs } from '../process.js';
 import { createLinuxBrowserGroup, linuxBrowserCgroup } from './linux-containment.js';
+import { defaultBrowserProfileRoot } from './trust.js';
 
 const require=createRequire(import.meta.url);
 const version='0.0.88';
@@ -82,8 +83,7 @@ async function windowsQuery(command:string,signal:AbortSignal){
 
 export async function browserProfileRunning(channel:string,profileRoot:string|undefined,signal:AbortSignal){
  const executable=channel==='msedge'?'msedge.exe':'chrome.exe';
- const defaultRoot=process.env.LOCALAPPDATA?join(process.env.LOCALAPPDATA,
-  ...(channel==='msedge'?['Microsoft','Edge']:['Google','Chrome']),'User Data'):undefined;
+ const defaultRoot=defaultBrowserProfileRoot(channel);
  const targetRoot=profileRoot??defaultRoot;
  try{
   const stdout=await windowsQuery('$session=(Get-Process -Id '+process.pid+').SessionId;'+
@@ -94,7 +94,8 @@ export async function browserProfileRunning(channel:string,profileRoot:string|un
    if(typeof command!=='string'||/\s"?--type(?:=|\s)/i.test(command))return false;
    const dataDirectory=/(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir(?:=|\s+)(?:"([^"]+)"|([^\s"]+)))/i.exec(command);
    const path=dataDirectory?.[1]??dataDirectory?.[2]??dataDirectory?.[3];
-   return path?Boolean(targetRoot&&relative(targetRoot,path)===''):profileRoot===undefined;
+    return path?Boolean(targetRoot&&relative(targetRoot,path)===''):
+     Boolean(defaultRoot&&targetRoot&&relative(defaultRoot,targetRoot)==='');
   });
  }catch{
   if(signal.aborted)throw browserInterrupt(signal);
@@ -106,7 +107,7 @@ export class BrowserProvider {
  private closing?:Promise<void>;
  private constructor(readonly client:Client,private readonly transport:StdioClientTransport,private readonly pid:number|null,
   private readonly closeScope?:()=>Promise<void>){}
- static async start(cli:string,args:string[],cwd:string,signal:AbortSignal,onClose:()=>void){
+ static async start(cli:string,args:string[],cwd:string,signal:AbortSignal,onClose:()=>void,extensionToken?:string){
   if(signal.aborted)throw browserInterrupt(signal);
   const [{Client},{StdioClientTransport}]=await Promise.all([
     import('@modelcontextprotocol/client'),import('@modelcontextprotocol/client/stdio'),
@@ -115,6 +116,8 @@ export class BrowserProvider {
     const value=process.env[key];
     return value===undefined?[]:[[key,value]];
   }));
+  if(extensionToken)env.PLAYWRIGHT_MCP_EXTENSION_TOKEN=extensionToken;
+  extensionToken=undefined;
   const scope=process.platform==='linux'?await createLinuxBrowserGroup(process.execPath,[cli,...args]).catch(()=>{
     throw browserError('BROWSER_LINUX_CONTAINMENT_UNAVAILABLE','The runtime cannot create a delegated browser cgroup');
   }):undefined;
@@ -129,7 +132,8 @@ export class BrowserProvider {
   signal.addEventListener('abort',interrupt,{once:true});
   try{
     if(signal.aborted)throw browserInterrupt(signal);
-    await client.connect(transport,{timeout:10000,signal});
+    try{await client.connect(transport,{timeout:10000,signal});}
+    finally{delete env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;}
     const listed=await client.listTools({}, {timeout:10000,signal});
     const tools=new Set(listed.tools.map(tool=>tool.name));
     if(requiredTools.some(tool=>!tools.has(tool)))

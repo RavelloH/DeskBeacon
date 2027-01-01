@@ -10,6 +10,14 @@ import {
 } from '../src/index.js';
 
 describe('protocol schemas', () => {
+  it('adds trusted browser attachment without sending new fields on legacy manual attachment', () => {
+    const schema=toolInputSchemas.browser_session;
+    const attach={deviceId:'fixture',action:'attach'};
+    expect(schema.parse(attach)).not.toHaveProperty('approval');
+    expect(schema.parse({...attach,approval:'trusted'})).toMatchObject({approval:'trusted'});
+    expect(schema.safeParse({...attach,approval:'trusted',token:'not-accepted-over-mcp'}).success).toBe(false);
+    expect(schema.safeParse({...attach,approval:'trusted',trustSubject:'not-accepted-over-mcp'}).success).toBe(false);
+  });
   it('registers core, Desktop and Browser MCP operations', () => {
     expect(Object.keys(toolInputSchemas)).toHaveLength(63);
     for(const name of ['desktop_status','desktop_list','desktop_snapshot','desktop_find',

@@ -7,4 +7,4 @@ export * from './batch.js';
 export * from './batch-executor.js';
 export * from './remote-secrets.js';
 export * from './remote-download.js';
-export { BROWSER_FILES_CAPABILITY } from './browser.js';
+export { BROWSER_FILES_CAPABILITY, BROWSER_TRUST_CAPABILITY } from './browser.js';

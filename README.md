@@ -172,7 +172,15 @@ deskbeacon config desktop-cursor false
 Agent 默认可通过 `browser` 操作已授权的设备。Windows x64 支持 Edge 和 Chrome。Linux x64 支持使用非 root 用户运行的独立无界面浏览器，需要为 DeskBeacon 运行时委派 cgroup v2 并安装相应浏览器。运行 `deskbeacon doctor` 检查本机依赖。Agent 可用 `browser` 的 `status` 查询设备支持的浏览器模式，用 `help` 查询每个动作的参数。
 
 - **使用独立浏览器**。调用 `launch`。Windows 可选 `mode: "headless"` 或 `mode: "headed"`。Linux 使用 `mode: "headless"`，安装 Chromium 时可选择 `channel: "chromium"`。默认使用临时资料。设置 `profile: "persistent"` 会为当前 Agent 授权保留专用资料，关闭浏览器再用相同渠道和资料模式启动时会复用登录态。
-- **连接正在使用的浏览器资料**。在目标资料中安装 [Playwright 官方扩展](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)，打开要共享的网站，再调用 `attach`。`channel` 可选 `msedge` 或 `chrome`，`profileDirectory` 默认是 `Default`。在扩展授权页选中要共享的标签或标签组，再点 **Allow**。一个连接可连续操作获批标签和 Agent 在其中新开的标签。重新附加时需要重新批准。共享资料沿用其中的账号状态，只应将它交给可信 Agent。
+- **连接正在使用的浏览器资料**。在目标资料中安装 [Playwright 官方扩展](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)，打开要共享的网站，再调用 `attach`。`channel` 可选 `msedge` 或 `chrome`，`profileDirectory` 默认是 `Default`。在扩展授权页选中要共享的标签或标签组，再点 **Allow**。一个连接可连续操作获批标签和 Agent 在其中新开的标签。人工附加重新连接时需要再次批准。共享资料沿用其中的账号状态，只应将它交给可信 Agent。
+
+### 受信自动重连（Windows）
+
+1. 让准备授权的 Agent 调用 `browser` 的 `status`，取得该设备上的 `trustSubject`。
+2. 在目标浏览器资料的 Playwright 扩展管理页复制令牌。在设备本机运行 `deskbeacon browser trust set <trustSubject> msedge Default`，按提示粘贴令牌。令牌由当前 Windows 用户加密保存。Chrome 使用 `chrome`，其他资料可传入其目录名，例如 `"Profile 1"`。
+3. 保持浏览器运行。Agent 以相同的渠道和资料目录调用 `attach`，在 `args` 中指定 `approval: "trusted"`。后续连接会在该资料内从新标签开始并复用登录态。
+
+用 `deskbeacon browser trust revoke <trustSubject> msedge Default` 撤销该 Agent 对该资料的本机信任。撤销会结束对应的受信连接。
 
 `headed` 和 `attach` 需要设备端策略为 `headed_allowed`，并且 DeskBeacon 正在 Windows 交互会话中运行。每次页面操作都使用当前授权下的 `sessionId` 和 `tabId`。用 `snapshot` 获取当前页面的元素引用，然后用 `interact` 操作。导航、切换标签或页面变化后，先刷新快照再使用引用。
 
