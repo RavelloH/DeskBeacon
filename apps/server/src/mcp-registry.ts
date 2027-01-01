@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { BATCH_TOOL_NAMES, PROTOCOL_VERSION, TOOL_NAMES, toolInputSchemas, type ToolName } from '@deskbeacon/protocol';
+import { BATCH_TOOL_NAMES, PROTOCOL_VERSION, TOOL_NAMES, batchBindingType, v2BatchFields, v2CallFields, toolInputSchemas,
+  type BatchToolName, type ToolName } from '@deskbeacon/protocol';
 import type { Tool } from '@modelcontextprotocol/server';
 import { AGENT_SCOPE } from './oauth-scopes.js';
 import { domains, readOnly, type Action, type Args } from './mcp-actions.js';
@@ -20,6 +21,7 @@ const batchCall = z.strictObject({
   tool: actionName,
   action: actionName,
   args: argsSchema.optional(),
+  ...v2CallFields,
 });
 const batchSchema = toolInputSchemas.batch;
 const batchArgs = z.strictObject({
@@ -30,6 +32,7 @@ const batchArgs = z.strictObject({
     calls: z.array(batchCall).min(1).max(6),
   })).min(1).max(6),
   maxResultBytes: batchSchema.shape.maxResultBytes.optional(),
+  ...v2BatchFields,
 });
 
 function isDomain(name: string): name is Domain {
@@ -84,15 +87,25 @@ function normalizeBatch(id: string | undefined, args: Args): Dispatch | ToolErro
       if (!route || !batchNames.has(route.operation)) {
         return invalid('batch', 'run', 'A call selects an action outside the batch allowlist.');
       }
-      const converted = validateAction(call.tool, call.action, route, id, call.args ?? {});
+      const args = { ...call.args };
+      for (const binding of call.bindings ?? []) {
+        if (batchBindingType(route.operation as BatchToolName, binding.field) !== binding.type || Object.hasOwn(args, binding.field))
+          return invalid('batch', 'run', 'Invalid input field for a batch reference.');
+        // Validate every literal field now. The resolved value is validated
+        // against the action schema again immediately before execution.
+        args[binding.field] = binding.type === 'number' ? 1 : 'file';
+      }
+      const converted = validateAction(call.tool, call.action, route, id, args);
       if ('isError' in converted) return converted;
       const { deviceId: _, ...input } = converted.input as Args;
-      calls.push({ id: call.id, tool: route.operation, input });
+      for (const binding of call.bindings ?? []) delete input[binding.field];
+      calls.push({ id: call.id, tool: route.operation, input,
+        bindings: call.bindings, when: call.when, select: call.select });
     }
     stages.push({ ...stage, calls });
   }
   const canonical = batchSchema.safeParse({ ...parsed.data, deviceId: id, stages });
-  if (!canonical.success) return invalid('batch', 'run', 'Batch violates the existing call or stage limits.');
+  if (!canonical.success) return invalid('batch', 'run', canonical.error.issues.map(issue => issue.message).join(' ').slice(0, 400));
   return { operation: 'batch', input: canonical.data };
 }
 

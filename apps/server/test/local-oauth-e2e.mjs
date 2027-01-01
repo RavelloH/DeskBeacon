@@ -196,6 +196,10 @@ try{
   });
  } else {
   await testExistingWorkflow();
+  const { runBatchV2E2e } = await import('./batch-v2-e2e.mjs');
+  await runBatchV2E2e({
+   request: (...args) => mcp(agent.access_token, ...args), deviceId: device.clientId, scratch,
+  });
  }
 } finally {
  daemon.stop();
@@ -394,7 +398,7 @@ async function testExistingWorkflow() {
  const found=await invoke('fs_find',{path:join(repoRoot, 'packages/protocol/src'),pattern:'tools.ts',maxResults:20},26);
  assert.ok(found.data.paths.some(p=>p.endsWith('tools.ts')),'fs_find pattern should match tools.ts');
  console.log('PASS fs_find pattern');
- const http=await invoke('http_request',{method:'GET',url:'http://127.0.0.1:8787/health',maxResponseBytes:1000,timeoutMs:5000},8);assert.equal(http.data.status,200);console.log('PASS http_request from Desk');
+ const http=await invoke('http_request',{method:'GET',url:base+'/health',maxResponseBytes:1000,timeoutMs:5000},8);assert.equal(http.data.status,200);console.log('PASS http_request from Desk');
  const info=await invoke('system_snapshot',{includeDisks:false,includeNetwork:false},9);assert.ok(info.data.memory.totalBytes>0);console.log('PASS system_snapshot');
  const dataBase64=Buffer.from('Agent->Desk test file','utf8').toString('base64');
  const upload=await invoke('transfer_upload',{description:'E2E upload',targetPath:join(scratch, 'agent-file.txt'),dataBase64,overwrite:true},10);assert.equal(upload.data.status,'completed');

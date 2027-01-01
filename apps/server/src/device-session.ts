@@ -1,10 +1,10 @@
 ﻿import { DurableObject } from "cloudflare:workers";
 import { createPreview,previewFromEdges,LIMITS, PROTOCOL_VERSION, ProtocolMessageSchema, RemoteSecretFilter, redactRemoteSecrets, type ProtocolMessage } from "@deskbeacon/protocol";
 import type { Env, DeviceRecord } from "./env.js";
-import { REMOTE_DOWNLOAD_CAPABILITY, remoteDownloadCommand, remoteDownloadLease } from '@deskbeacon/protocol';
+import { BATCH_V2_CAPABILITY, REMOTE_DOWNLOAD_CAPABILITY, remoteDownloadCommand, remoteDownloadLease } from '@deskbeacon/protocol';
 import type { RemoteDownloadProgress } from '@deskbeacon/protocol';
 
-type DeviceAttachment = { epoch: number; deviceId?: string; ownerId?: string; browser?: boolean; remoteDownload?: boolean };
+type DeviceAttachment = { epoch: number; deviceId?: string; ownerId?: string; browser?: boolean; remoteDownload?: boolean; batchV2?: boolean };
 type DownloadReply = { progress?: RemoteDownloadProgress | undefined; errorCode?: string | undefined };
 
 type Waiter = {
@@ -33,7 +33,7 @@ export class DeviceSession extends DurableObject<Env> {
   // Foreground admission and scheduling are owned by the device runtime.
   // These exist only while a synchronous MCP request is alive. No polling or alarms.
   private socketWaiters=new Set<(socket:WebSocket)=>void>();
-  private pendingDispatches=new Map<string,{send:(socket:WebSocket)=>void;attempts:number;browser:boolean}>();
+  private pendingDispatches=new Map<string,{send:(socket:WebSocket)=>void;attempts:number;browser:boolean;batchV2:boolean}>();
   private downloadWaiters = new Map<string, { socket: WebSocket; id: string; resolve: (result: DownloadReply) => void }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -67,9 +67,10 @@ export class DeviceSession extends DurableObject<Env> {
   private epoch(): number {
     return Number((this.ctx.storage.sql.exec("SELECT value FROM state WHERE key='epoch'").toArray()[0] as Row | undefined)?.value ?? 0);
   }
-  private replayDispatches(socket:WebSocket,browser:boolean){
+  private replayDispatches(socket:WebSocket,browser:boolean,batchOnly=false){
     for(const [id,pending] of this.pendingDispatches){
-      if(pending.browser!==browser)continue;
+      if(pending.browser!==browser || (batchOnly && !pending.batchV2))continue;
+      if(pending.batchV2 && !(socket.deserializeAttachment() as DeviceAttachment).batchV2)continue;
       if(this.lookup(id)?.status!=="dispatched"){this.pendingDispatches.delete(id);continue;}
       if(pending.attempts>=3)continue;
       pending.attempts++;
@@ -101,7 +102,7 @@ export class DeviceSession extends DurableObject<Env> {
       }
     }
     const pending=this.ctx.storage.sql.exec(
-      "SELECT id FROM ops WHERE grant_id IN (SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?) AND status IN ('dispatched','accepted','running') AND (tool GLOB 'desktop_*' OR tool GLOB 'browser_*' OR tool='screen_capture')",oauthGrantId
+      "SELECT id FROM ops WHERE grant_id IN (SELECT grant_id FROM desktop_grant_links WHERE oauth_grant_id=?) AND status IN ('dispatched','accepted','running') AND (tool GLOB 'desktop_*' OR tool GLOB 'browser_*' OR tool IN ('screen_capture','batch'))",oauthGrantId
     ).toArray() as Row[];
     for(const {id} of pending){
       this.pendingDispatches.delete(id);
@@ -356,6 +357,7 @@ export class DeviceSession extends DurableObject<Env> {
   private async dispatch(body:Rpc):Promise<Record<string,unknown>> {
     const isFg=FG.has(body.name);
     const browser=body.name.startsWith('browser_');
+    const batchV2=body.name==='batch'&&body.input.version===2;
     const canCancel=isFg||browser||body.name==='batch'||body.name.startsWith('desktop_')||
       (body.name==='screen_capture'&&['app','window'].includes(String(body.input.target)));
     const input=body.input;
@@ -379,14 +381,16 @@ export class DeviceSession extends DurableObject<Env> {
     }
     if(!this.currentSocket()&&!await this.waitForSocket(LIMITS.shortDisconnectGraceMs))
       return failure("DEVICE_OFFLINE","Device did not reconnect within the 60s dispatch window; command was not sent",body.operationId);
-    if(browser)await this.waitForSocket(3000,true);
+    if(browser||batchV2)await this.waitForSocket(3000,true);
     if(this.grantRevoked(body.grantId,body.oauthGrantId))return failure("FORBIDDEN","Agent grant revoked",body.operationId);
     const socket=this.currentSocket();
     if(!socket)return failure("DEVICE_OFFLINE","Device disconnected",body.operationId);
     if(browser&&!(socket.deserializeAttachment() as {browser?:boolean}|null)?.browser)
       return failure("BROWSER_VERSION_REQUIRED","The connected Device Runtime does not advertise browser-v1",body.operationId);
+    if(batchV2&&!(socket.deserializeAttachment() as DeviceAttachment|null)?.batchV2)
+      return failure('BATCH_VERSION_REQUIRED','Update the Device Runtime to use Batch V2.',body.operationId);
     const opId=body.operationId;
-    const fallback=body.name==='batch'?LIMITS.maxForegroundTimeoutMs:isFg?LIMITS.defaultForegroundTimeoutMs:
+    const fallback=body.name==='batch'?(batchV2?120_000:LIMITS.maxForegroundTimeoutMs):isFg?LIMITS.defaultForegroundTimeoutMs:
       browser&&body.input.action==='attach'?145_000:
       body.name==='browser_wait'&&body.input.condition==='delay'?Math.max(30_000,Number(body.input.milliseconds)+5_000):30_000;
     const timeout=Math.min(LIMITS.maxForegroundTimeoutMs,Math.max(1000,Number(body.input.timeoutMs??((body.input.command as Record<string,unknown>|undefined)?.timeoutMs)??fallback)));
@@ -431,7 +435,7 @@ export class DeviceSession extends DurableObject<Env> {
     };
     // Bound total delivery attempts (initial + up to two reconnects).
     // Until a reconnect or result, no timer runs and no Alarm is scheduled.
-    const pending={send:sendDispatch,attempts:1,browser};
+    const pending={send:sendDispatch,attempts:1,browser,batchV2};
     this.pendingDispatches.set(opId,pending);
     try{sendDispatch(socket);}catch{/* Only a connection event may trigger another attempt. */}
     try{return await response;}finally{this.pendingDispatches.delete(opId);}
@@ -496,9 +500,11 @@ export class DeviceSession extends DurableObject<Env> {
     if(msg.type==="device.hello") return;
     if(msg.type==='device.capabilities'){
       const browser=msg.payload.capabilities.includes('browser-v1');
-      ws.serializeAttachment({...attachment,browser,remoteDownload:msg.payload.capabilities.includes(REMOTE_DOWNLOAD_CAPABILITY)});
+      const batchV2=msg.payload.capabilities.includes(BATCH_V2_CAPABILITY);
+      ws.serializeAttachment({...attachment,browser,batchV2,remoteDownload:msg.payload.capabilities.includes(REMOTE_DOWNLOAD_CAPABILITY)});
       for(const notify of [...this.socketWaiters])notify(ws);
       if(browser&&attachment.browser===undefined)this.replayDispatches(ws,true);
+      if(batchV2&&attachment.batchV2===undefined)this.replayDispatches(ws,false,true);
       if(!browser){
         for(const [id,pending] of this.pendingDispatches){
           if(pending.browser)this.finish(id,failure('BROWSER_VERSION_REQUIRED',

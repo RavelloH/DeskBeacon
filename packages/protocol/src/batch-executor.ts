@@ -1,4 +1,4 @@
-import type { BatchInput, BatchToolName } from './batch.js';
+import { batchBindingType, type BatchInput, type BatchToolName } from './batch.js';
 import { normalizeToolError } from './errors.js';
 
 export type BatchInvoke = (tool:BatchToolName,input:Record<string,unknown>,callId:string)=>Promise<Record<string,unknown>>;
@@ -6,6 +6,7 @@ export type BatchCallResult = {
   id:string;tool:BatchToolName;ok:boolean;durationMs:number;
   result?:unknown;error?:{code:string;message:string};
   truncated?:boolean;resultBytes?:number;operationId?:string;childOperationId?:string;
+  skipped?:boolean;
 };
 type BatchStageResult={index:number;parallel:boolean;results:BatchCallResult[];stoppedEarly:boolean};
 const clip=(text:string,n=900)=>text.slice(0,n);
@@ -37,12 +38,34 @@ function bounded(value:Record<string,unknown>,maxBytes:number){
     result:{summary:'Sub-tool output exceeds the batch preview budget; call the tool separately or page its output.',
       ...(opId?{operationId:opId}:{}),...(childId?{childOperationId:childId}:{})}};
 }
+
+type Scalar = string | number | boolean | null;
+type Path = (string | number)[];
+function valueAt(value: unknown, path: Path): Scalar | undefined {
+  for (const key of path) {
+    if (!value || typeof value !== 'object' || (typeof key === 'number') !== Array.isArray(value) ||
+        !Object.hasOwn(value, key) || ['__proto__', 'prototype', 'constructor'].includes(String(key))) return undefined;
+    value = (value as Record<string | number, unknown>)[key];
+  }
+  if (typeof value === 'string') return new TextEncoder().encode(value).length <= 8192 ? value : undefined;
+  return value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ? value : undefined;
+}
 export async function executeToolBatch(
   request:BatchInput,invoke:BatchInvoke,shouldStop:()=>boolean=()=>false
 ):Promise<{stages:BatchStageResult[];completed:number;failed:number;skipped:number;stoppedEarly:boolean;durationMs:number}>{
   const start=Date.now(),stages:BatchStageResult[]=[];
   const total=request.stages.reduce((count,stage)=>count+stage.calls.length,0);
   let completed=0,failed=0,stop=false;
+  const v2 = request.version === 2;
+  const lookups = new Map<string, Map<string, Path>>();
+  const scalars = new Map<string, Map<string, Scalar>>();
+  if (v2) for (const { calls } of request.stages) for (const call of calls) {
+    for (const ref of [...(call.bindings ?? []).map(binding => binding.from), ...(call.when ? [call.when.from] : [])]) {
+      let paths = lookups.get(ref.callId);
+      if (!paths) lookups.set(ref.callId, paths = new Map());
+      paths.set(JSON.stringify(ref.path), ref.path);
+    }
+  }
   const execute=async(call:BatchInput['stages'][number]['calls'][number]):Promise<BatchCallResult>=>{
     const began=Date.now();
     if(shouldStop())return {id:call.id,tool:call.tool,ok:false,durationMs:0,error:{code:'CANCELLED',message:'Batch was cancelled'}};
@@ -53,10 +76,47 @@ export async function executeToolBatch(
       return {id:call.id,tool:call.tool,ok:false,durationMs:0,
         error:{code:'CROSS_DEVICE_FORBIDDEN',message:'Nested deviceId must match batch deviceId.'}};
     }
+    const input = { ...call.input, deviceId: request.deviceId } as Record<string, unknown>;
+    const unavailable = () => {
+      failed++;
+      return { id: call.id, tool: call.tool, ok: false, durationMs: Date.now() - began,
+        error: { code: 'BATCH_REFERENCE_UNAVAILABLE', message: 'The earlier call did not return a matching scalar.' } };
+    };
+    if (v2 && call.when) {
+      const value = scalars.get(call.when.from.callId)?.get(JSON.stringify(call.when.from.path));
+      if (value === undefined) return unavailable();
+      if (value !== call.when.equals) return { id: call.id, tool: call.tool, ok: true, skipped: true, durationMs: 0 };
+    }
+    if (v2) for (const binding of call.bindings ?? []) {
+      const value = scalars.get(binding.from.callId)?.get(JSON.stringify(binding.from.path));
+      if (typeof value !== binding.type || batchBindingType(call.tool, binding.field) !== binding.type ||
+          Object.hasOwn(call.input, binding.field)) return unavailable();
+      input[binding.field] = value;
+    }
     try{
-      const result=await invoke(call.tool,{...call.input,deviceId:request.deviceId},call.id);
+      const result=await invoke(call.tool,input,call.id);
       const error=failure(result);
-      const output=bounded(result,request.maxResultBytes);
+      if (v2 && !error) {
+        const paths = lookups.get(call.id);
+        if (paths) {
+          const found = new Map<string, Scalar>();
+          for (const [key, path] of paths) {
+            const value = valueAt(result, path);
+            if (value !== undefined) found.set(key, value);
+          }
+          scalars.set(call.id, found);
+        }
+      }
+      const selected = v2 && call.select && !error ? Object.fromEntries(call.select.flatMap(field => {
+        const value = valueAt(result, field.path);
+        return value === undefined ? [] : [[field.name, value]];
+      })) : undefined;
+      const preview = selected ? {
+        selected,
+        ...(typeof result.operationId === 'string' && { operationId: result.operationId }),
+        ...(typeof result.childOperationId === 'string' && { childOperationId: result.childOperationId }),
+      } : result;
+      const output=bounded(preview, v2 ? Math.floor(request.maxResultBytes / total) : request.maxResultBytes);
       if(error)failed++;else completed++;
       return {id:call.id,tool:call.tool,ok:!error,durationMs:Date.now()-began,
         ...(error?{error}:{}),
@@ -70,7 +130,20 @@ export async function executeToolBatch(
   for(const [index,stage] of request.stages.entries()){
     if(stop||shouldStop())break;
     const results:BatchCallResult[]=[];
-    if(stage.parallel){
+    if(stage.parallel && v2){
+      let next = 0;
+      let halted = false;
+      const ordered: BatchCallResult[] = [];
+      await Promise.all(Array.from({ length: Math.min(request.maxConcurrency ?? 2, stage.calls.length) }, async () => {
+        while (!halted && !shouldStop() && next < stage.calls.length) {
+          const callIndex = next++;
+          const result = await execute(stage.calls[callIndex]!);
+          ordered[callIndex] = result;
+          if (stage.failFast && !result.ok) halted = true;
+        }
+      }));
+      results.push(...ordered);
+    }else if(stage.parallel){
       // Parallel means independent calls. The shared device pool alone limits command execution.
       results.push(...await Promise.all(stage.calls.map(execute)));
     }else{
@@ -85,5 +158,5 @@ export async function executeToolBatch(
     if(stoppedEarly)stop=true;
   }
   return {stages,completed,failed,skipped:total-completed-failed,
-    stoppedEarly:stop,durationMs:Date.now()-start};
+    stoppedEarly:stop||(v2&&shouldStop()),durationMs:Date.now()-start};
 }

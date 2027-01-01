@@ -2,11 +2,76 @@ import {describe,it,expect} from 'vitest';
 import {batchInputSchema,toolInputSchemas,TOOL_NAMES} from '@deskbeacon/protocol';
 import {executeToolBatch} from '../src/batch.js';
 import {dispatchTool} from '../src/api.js';
+import {resolveMcpCall} from '../src/mcp-registry.js';
 
 function parse(stages:unknown,maxResultBytes?:number){
  return batchInputSchema.parse({deviceId:'dev-1',description:'Agent development batch',
    stages,...(maxResultBytes?{maxResultBytes}:{})});
 }
+describe('Batch V2', () => {
+ const ref = { callId: 'stat', path: ['data', 'entries', 0, 'path'] };
+ const bind = { from: ref, field: 'path', type: 'string' };
+ const stat = { id: 'stat', tool: 'fs_stat', input: { paths: ['fixture.txt'] } };
+ const read = { id: 'read', tool: 'fs_read', input: {}, bindings: [bind] };
+ const request = (stages: unknown) => ({ version: 2, deviceId: 'test', description: 'Read a synthetic file', stages });
+
+ it('rejects same-stage, forward, cyclic and executable argument references', () => {
+  for (const stages of [
+   [{ calls: [stat, read] }],
+   [{ calls: [read] }, { calls: [stat] }],
+   [{ calls: [{ ...stat, when: { from: { callId: 'read', path: ['status'] }, equals: 'completed' } }] }, { calls: [read] }],
+   [{ calls: [stat] }, { calls: [{ ...read, tool: 'exec_foreground', bindings: [{ ...bind, field: 'command' }] }] }],
+   [{ calls: [stat] }, { calls: [{ ...read, bindings: [{ ...bind, from: { ...ref, path: ['__proto__'] } }] }] }],
+  ]) expect(batchInputSchema.safeParse(request(stages)).success).toBe(false);
+ });
+
+ it('revalidates nested routing and accepts a typed binding for a required file path', () => {
+  const args = { version: 2, description: 'Inspect fixture', stages: [
+   { calls: [{ id: 'stat', tool: 'fs', action: 'stat', args: { paths: ['fixture.txt'] } }] },
+   { calls: [{ id: 'read', tool: 'fs', action: 'read', bindings: [bind] }] },
+  ] };
+  const call = resolveMcpCall('batch', { action: 'run', deviceId: 'test', args });
+  expect(call).toMatchObject({ operation: 'batch', input: { version: 2 } });
+  const injected = { ...args, stages: [args.stages[0]!, {
+   calls: [{ ...args.stages[1]!.calls[0], args: { deviceId: 'outside' } }],
+  }] };
+  expect(resolveMcpCall('batch', { action: 'run', deviceId: 'test', args: injected })).toMatchObject({ isError: true });
+ });
+
+ it('passes only successful scalar results to later stages and returns a bounded projection', async () => {
+  const file = { path: 'fixture.txt', kind: 'file' };
+  let readCalls = 0;
+  const when = { from: { callId: 'stat', path: ['data', 'entries', 0, 'kind'] }, equals: 'file' };
+  const batch = batchInputSchema.parse(request([{ calls: [{ ...stat,
+   select: [{ name: 'kind', path: ['data', 'entries', 0, 'kind'] }] }] }, { calls: [{ ...read, when }] }]));
+  const output = await executeToolBatch(batch, async (tool, input) => {
+   if (tool === 'fs_stat') return { data: { entries: [file], unused: 'unwanted'.repeat(4096) } };
+   readCalls++;
+   expect(input).toEqual({ deviceId: 'test', path: 'fixture.txt' });
+   return { data: { content: 'ok' } };
+  });
+  expect(readCalls).toBe(1);
+  expect(output.stages[0]?.results[0]?.result).toEqual({ selected: { kind: 'file' } });
+  const skipped = await executeToolBatch(batch, async () => ({ data: { entries: [{ ...file, kind: 'directory' }] } }));
+  expect(skipped.skipped).toBe(1);
+  expect(skipped.stages[1]?.results[0]).toMatchObject({ skipped: true });
+  const unavailable = await executeToolBatch(batch, async () => ({ data: { entries: [] } }));
+  expect(unavailable.stages[1]?.results[0]?.error?.code).toBe('BATCH_REFERENCE_UNAVAILABLE');
+ });
+
+ it('limits parallelism and stops allocating steps after a fail-fast result', async () => {
+  const calls = Array.from({ length: 6 }, (_, i) => ({ ...stat, id: 's' + i }));
+  const batch = batchInputSchema.parse({ ...request([{ calls, parallel: true }]), maxConcurrency: 2 });
+  const entered: string[] = [];
+  const output = await executeToolBatch(batch, async (_, __, id) => {
+   entered.push(id);
+   await new Promise(resolve => setTimeout(resolve, id === 's0' ? 10 : 20));
+   return id === 's0' ? { isError: true, code: 'FAIL' } : { data: {} };
+  });
+  expect(entered).toEqual(['s0', 's1']);
+  expect(output.skipped).toBe(4);
+ });
+});
 describe('General-purpose MCP batch',()=>{
  it('exposes only the universal batch tool alongside foreground commands',()=>{
    expect(TOOL_NAMES).toContain('batch');

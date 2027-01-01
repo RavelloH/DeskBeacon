@@ -107,7 +107,14 @@ export const domains = {
     actions: {
       run: route('batch', 'mixed', {
         description: 'Inspect example files',
-        stages: [{ calls: [{ id: 'read', tool: 'fs', action: 'read', args: { path } }] }],
+        version: 2,
+        stages: [
+          { calls: [{ id: 'stat', tool: 'fs', action: 'stat', args: { paths: [path] },
+            select: [{ name: 'kind', path: ['data', 'entries', 0, 'kind'] }] }] },
+          { calls: [{ id: 'read', tool: 'fs', action: 'read', args: { maxLines: 8 },
+            bindings: [{ field: 'path', type: 'string', from: { callId: 'stat', path: ['data', 'entries', 0, 'path'] } }],
+            when: { from: { callId: 'stat', path: ['data', 'entries', 0, 'kind'] }, equals: 'file' } }] },
+        ],
       }),
     },
   },

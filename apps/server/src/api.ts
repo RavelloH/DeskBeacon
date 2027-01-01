@@ -44,8 +44,10 @@ export async function dispatchTool(env: Env, name: ToolName, input: unknown, gra
     // History is stored by the DO, not on the device. Rare history-containing
     // batches retain the server orchestrator; commands still use the device pool.
     if(batch.stages.some(s=>s.calls.some(c=>c.tool==='operation_get'||c.tool==='operation_output')) ||
-       new TextEncoder().encode(JSON.stringify(batch)).byteLength>LIMITS.controlFrameBytes-16_384)
+       new TextEncoder().encode(JSON.stringify(batch)).byteLength>LIMITS.controlFrameBytes-16_384) {
+      if (batch.version === 2) return secureError('INVALID_INPUT', 'Batch V2 must fit one device request.');
       return executeToolBatch(batch,(tool,subInput)=>dispatchTool(env,tool,subInput,grantId,actorName,oauth));
+    }
   }
   if (name === "device_list") {
     if(!oauth)return secureError("OAUTH_UNAVAILABLE","Cannot verify device grants");
@@ -138,9 +140,10 @@ export function makeMcpServer(env: Env, grantId: string, actorName?: string, oau
     }
     const call = resolveMcpCall(params.name, input);
     if ('isError' in call) return mcpResult(call);
-    const interactive=call.operation.startsWith('browser_')||call.operation.startsWith('desktop_')||call.operation==='screen_capture';
-    const oauthGrantId=interactive&&lookupOAuthGrant?await lookupOAuthGrant():undefined;
-    if(interactive&&lookupOAuthGrant&&!oauthGrantId)return mcpResult(secureError('FORBIDDEN','Agent grant is no longer available'));
+    const revocable=call.operation.startsWith('browser_')||call.operation.startsWith('desktop_')||call.operation==='screen_capture'||
+      (call.operation==='batch' && (call.input as {version?: number}).version === 2);
+    const oauthGrantId=revocable&&lookupOAuthGrant?await lookupOAuthGrant():undefined;
+    if(revocable&&lookupOAuthGrant&&!oauthGrantId)return mcpResult(secureError('FORBIDDEN','Agent grant is no longer available'));
     const result = await dispatchTool(env, call.operation, call.input, grantId, actorName, oauth, oauthGrantId);
     return mcpResult(result, call.operation);
   });

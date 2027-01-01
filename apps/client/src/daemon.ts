@@ -27,6 +27,7 @@ import {normalizeDesktopMode,normalizeDesktopCursor} from './desktop/defaults.js
 import {isDesktopObservation} from './desktop/policy.js';
 import type {BrowserAdapter} from './browser/adapter.js';
 import { REMOTE_DOWNLOAD_CAPABILITY, type RemoteDownloadJob, type RemoteDownloadLease } from '@deskbeacon/protocol';
+import { BATCH_V2_CAPABILITY } from '@deskbeacon/protocol';
 import { RemoteDownloads } from './remote-download.js';
 import { DownloadError } from './remote-download-file.js';
 
@@ -58,6 +59,7 @@ export class ClientDaemon extends EventEmitter {
   private readonly remoteDownloads: RemoteDownloads;
   private downloadLeases = new Map<string, (value: { lease?: RemoteDownloadLease | undefined; errorCode?: string | undefined }) => void>();
   private downloadReportAcks = new Map<string, string>();
+  private batchV2Grants = new Map<string, string>();
   private workspaces=new Map<string,{cwd:string;version:number;shellProfile:string}>();
   private stopped=false;
   private forceRefresh=false;
@@ -464,6 +466,7 @@ export class ClientDaemon extends EventEmitter {
       if(expiry<=now)this.revokedDesktopGrants.delete(id);
     this.revokedDesktopGrants.set(grantId,Date.parse(expiresAt));
     this.remoteDownloads.revoke(grantId);
+    await Promise.allSettled([...this.batchV2Grants].filter(([, owner]) => owner === grantId).map(([id]) => this.supervisor.stop(id)));
     const pending=[...this.desktopOperations.values()].filter(operation=>operation.grantId===grantId);
     this.cancelDesktopOperations(undefined,grantId);
     await Promise.all(pending.map(operation=>operation.finished));
@@ -601,7 +604,7 @@ export class ClientDaemon extends EventEmitter {
       if(this.handshakeTimer){clearTimeout(this.handshakeTimer);this.handshakeTimer=undefined;}
       if(this.disconnectTimer){clearTimeout(this.disconnectTimer);this.disconnectTimer=undefined;}
       this.send({type:'device.hello',payload:{deviceName:this.config.deviceName,platform:platform(),clientVersion:codeVersion(),protocolVersion:PROTOCOL_VERSION}});
-      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1',REMOTE_DOWNLOAD_CAPABILITY]}});
+      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1',REMOTE_DOWNLOAD_CAPABILITY,BATCH_V2_CAPABILITY]}});
       this.remoteDownloads.setConnected(true);
       if(this.ws?.readyState===WebSocket.OPEN){
         this.heartbeatSentAt=performance.now();
@@ -800,8 +803,17 @@ export class ClientDaemon extends EventEmitter {
     if(tool==='batch'){
       const batch=input as BatchInput;
       this.supervisor.trackBatch(operationId,true);
+      let timedOut = false;
+      let stopping: Promise<unknown> | undefined;
+      const timer = batch.version === 2 ? setTimeout(() => {
+        timedOut = true;
+        stopping = this.supervisor.stop(operationId).catch(() => {});
+      }, batch.timeoutMs ?? 120_000) : undefined;
+      if (batch.version === 2) this.batchV2Grants.set(operationId, grantId);
       try{
-        return await executeToolBatch(batch,async(name,subInput,callId)=>{
+        const result = await executeToolBatch(batch,async(name,subInput,callId)=>{
+          if (batch.version === 2 && (this.revokedDesktopGrants.get(grantId) ?? 0) > Date.now())
+            return { isError: true, code: 'FORBIDDEN', message: 'Agent grant revoked.' };
           const parsed=toolInputSchemas[name].safeParse(subInput);
           if(!parsed.success)return {isError:true,code:'INVALID_INPUT',message:parsed.error.message.slice(0,1500)};
           if(name==='operation_get'||name==='operation_output')
@@ -831,8 +843,14 @@ export class ClientDaemon extends EventEmitter {
                 stdoutBytes:outPreview.originalBytes,stderrBytes:errPreview.originalBytes}};
           }
           return {status:'completed',childOperationId:localId,data:result};
-        },()=>this.supervisor.isCancelled(operationId));
-      }finally{this.supervisor.trackBatch(operationId,false);}
+        },()=>timedOut || this.supervisor.isCancelled(operationId));
+        return timer ? { ...result, timedOut } : result;
+      }finally{
+        clearTimeout(timer);
+        await stopping;
+        this.batchV2Grants.delete(operationId);
+        this.supervisor.trackBatch(operationId,false);
+      }
     }
     if(tool==='batch_output'){
       const parent=this.db.prepare('SELECT grant_id,record_path FROM activity WHERE id=? AND tool=?')
