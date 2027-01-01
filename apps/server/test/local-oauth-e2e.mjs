@@ -144,7 +144,7 @@ const config = {
  accessTokenExpiresAt: Date.now() + device.expires_in * 1000,
 };
 saveConfig({ ...config, desktopMode: baselineGui ? 'headed_allowed' : 'headless_only', desktopCursor: false });
-const daemon = new ClientDaemon(config);
+let daemon = new ClientDaemon(config);
 try{
  await daemon.connect();
  for(let i=0;i<70&&(await daemon.status()).state!=='connected';i++)await new Promise(r=>setTimeout(r,100));
@@ -157,6 +157,19 @@ try{
    deviceId: device.clientId,
    directory: baselineDirectory,
    gui: baselineGui,
+  });
+ } else if (process.env.DESKBEACON_REMOTE_E2E === 'device-download') {
+  const { runDeviceDownloadE2e } = await import('./remote-device-download-e2e.mjs');
+  await runDeviceDownloadE2e({
+   request: (...args) => mcp(agent.access_token, ...args),
+   secondAgent: (...args) => mcp(agentSingle.access_token, ...args),
+   deviceId: device.clientId, daemon, scratch,
+   restart: async () => {
+    await daemon.shutdown();
+    daemon = new ClientDaemon(config);
+    await daemon.connect();
+    return daemon;
+   },
   });
  } else if (process.env.DESKBEACON_REMOTE_E2E === 'recovery') {
   const { runR2RecoveryE2e } = await import('./remote-transfer-recovery-e2e.mjs');

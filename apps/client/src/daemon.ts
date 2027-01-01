@@ -26,6 +26,9 @@ import {codeVersion} from './version.js';
 import {normalizeDesktopMode,normalizeDesktopCursor} from './desktop/defaults.js';
 import {isDesktopObservation} from './desktop/policy.js';
 import type {BrowserAdapter} from './browser/adapter.js';
+import { REMOTE_DOWNLOAD_CAPABILITY, type RemoteDownloadJob, type RemoteDownloadLease } from '@deskbeacon/protocol';
+import { RemoteDownloads } from './remote-download.js';
+import { DownloadError } from './remote-download-file.js';
 
 
 
@@ -52,6 +55,9 @@ export class ClientDaemon extends EventEmitter {
   readonly db:DatabaseSync;
   readonly supervisor:TaskSupervisor;
   readonly journal:RecordJournal;
+  private readonly remoteDownloads: RemoteDownloads;
+  private downloadLeases = new Map<string, (value: { lease?: RemoteDownloadLease | undefined; errorCode?: string | undefined }) => void>();
+  private downloadReportAcks = new Map<string, string>();
   private workspaces=new Map<string,{cwd:string;version:number;shellProfile:string}>();
   private stopped=false;
   private forceRefresh=false;
@@ -154,6 +160,11 @@ export class ClientDaemon extends EventEmitter {
     this.db.prepare('DELETE FROM unacked_results WHERE device_id IS NULL OR device_id<>?').run(config.deviceId);
     this.journal=new RecordJournal(join(dataDir,'records'),(id,stream,size)=>this.emit('journal-output',{taskId:id,stream,size}));
     this.supervisor=new TaskSupervisor(this.db,join(dataDir,'output'),()=>this.emit('change'),this.journal);
+    this.remoteDownloads = new RemoteDownloads(this.db, config.deviceId, job => this.remoteDownloadLease(job), (job, progress) => {
+      const messageId = this.send({ type: 'remote-download.report',
+        payload: { transferId: job.transferId, grantId: job.grantId, progress } });
+      this.downloadReportAcks.set(job.downloadId, messageId);
+    });
     this.reconcileJournalReceipts();
   }
   /** Repair the crash window after JSONL fsync but before the SQLite receipt/ACK transaction. */
@@ -205,7 +216,7 @@ export class ClientDaemon extends EventEmitter {
           {actor_name:string|null;grant_id:string;request_json:string|null;cwd:string|null}|undefined;
         return {...task,...(row?{actorName:row.actor_name,grantId:row.grant_id,requestJson:row.request_json,cwd:row.cwd}:{})};
       }),...(includeBackground?{background:this.supervisor.list()}:{}),
-      transfers:[...this.transfers].map(([id,t])=>({id,...t}))};
+      transfers:[...[...this.transfers].map(([id,t])=>({id,...t})), ...this.remoteDownloads.tasks()]};
   }
   activityList(options:ActivityPageOptions={}){
     const page=activityPage(this.db,options);
@@ -383,6 +394,9 @@ export class ClientDaemon extends EventEmitter {
       const pongAge=this.lastHeartbeatAt===null?'never':String(Date.now()-this.lastHeartbeatAt)+'ms';
       this.recordConnection('websocket_closed','code='+code+' age='+age+'ms pongAge='+pongAge+' awaiting='+this.heartbeatAwaiting+' misses='+this.heartbeatMisses+' reason='+reason.toString());
       this.ready=false;this.state='disconnected';
+      this.remoteDownloads.setConnected(false);
+      this.downloadReportAcks.clear();
+      for (const complete of this.downloadLeases.values()) complete({ errorCode: 'DEVICE_DISCONNECTED' });
       this.cancelRenames('DEVICE_DISCONNECTED');
       this.heartbeatAwaiting=false;this.latencyMs=null;this.emit('change');
       // shutdown() closes the socket asynchronously; never create a new 60s timer afterward.
@@ -449,6 +463,7 @@ export class ClientDaemon extends EventEmitter {
     for(const [id,expiry] of this.revokedDesktopGrants)
       if(expiry<=now)this.revokedDesktopGrants.delete(id);
     this.revokedDesktopGrants.set(grantId,Date.parse(expiresAt));
+    this.remoteDownloads.revoke(grantId);
     const pending=[...this.desktopOperations.values()].filter(operation=>operation.grantId===grantId);
     this.cancelDesktopOperations(undefined,grantId);
     await Promise.all(pending.map(operation=>operation.finished));
@@ -459,6 +474,7 @@ export class ClientDaemon extends EventEmitter {
     await this.browser?.dispose(grantId);
   }
   async stopTask(operationId:string){
+    if (this.remoteDownloads.cancel(operationId)) return { stopped: true, taskId: operationId };
     const desktop=this.cancelDesktopOperations(operationId);
     const result=await this.supervisor.stop(operationId);
     if(!desktop)return result;
@@ -476,6 +492,7 @@ export class ClientDaemon extends EventEmitter {
     if(this.handshakeTimer)clearTimeout(this.handshakeTimer);
     if(this.reconnectTimer)clearTimeout(this.reconnectTimer);
     this.cancelDesktopOperations();
+    void this.remoteDownloads.stop();
     void this.disposeInteractiveRuntime().catch(error=>logEvent('execution','interactive.dispose_failed','warn',{error}));
     this.ws?.close();this.journal.closeAll();this.db.close();
   }
@@ -491,6 +508,7 @@ export class ClientDaemon extends EventEmitter {
     // the transport immediately rather than waiting up to 30 seconds.
     this.ws?.terminate();
     this.cancelDesktopOperations();
+    const downloadsStopped = this.remoteDownloads.stop();
     const ids=new Set(this.supervisor.active().map(task=>task.id.split(':')[0]!));
     await Promise.allSettled([...ids].map(id=>this.supervisor.stop(id)));
     const deadline=Date.now()+7500;
@@ -498,6 +516,7 @@ export class ClientDaemon extends EventEmitter {
       await new Promise(resolve=>setTimeout(resolve,75));
     }
     await this.disposeInteractiveRuntime().catch(error=>logEvent('execution','interactive.dispose_failed','warn',{error}));
+    await downloadsStopped;
     // Background close listeners must finish SQLite updates before DB shutdown.
     this.journal.closeAll();this.db.close();
   }
@@ -507,6 +526,22 @@ export class ClientDaemon extends EventEmitter {
     this.ws.send(JSON.stringify({version:PROTOCOL_VERSION,messageId,
       deviceId:this.config.deviceId,connectionEpoch:this.epoch,...value}));
     return messageId;
+  }
+  private async remoteDownloadLease(job: RemoteDownloadJob) {
+    if (!this.ready || this.stopped) throw new DownloadError('DEVICE_DISCONNECTED', true);
+    const messageId = this.send({ type: 'remote-download.lease', payload: {
+      downloadId: job.downloadId, transferId: job.transferId, grantId: job.grantId,
+    } });
+    return new Promise<RemoteDownloadLease>((resolve, reject) => {
+      const timer = setTimeout(() => complete({ errorCode: 'REMOTE_DOWNLOAD_LEASE_TIMEOUT' }), 5_000);
+      const complete = (value: { lease?: RemoteDownloadLease | undefined; errorCode?: string | undefined }) => {
+        clearTimeout(timer);
+        this.downloadLeases.delete(messageId);
+        if (value.lease) resolve(value.lease);
+        else reject(new DownloadError(value.errorCode ?? 'REMOTE_STORAGE_UNAVAILABLE'));
+      };
+      this.downloadLeases.set(messageId, complete);
+    });
   }
   private async sendSafe(value:Record<string,unknown>):Promise<string>{
     while(this.ws?.readyState===WebSocket.OPEN&&this.ws.bufferedAmount>512*1024)await new Promise(r=>setTimeout(r,20));
@@ -566,7 +601,8 @@ export class ClientDaemon extends EventEmitter {
       if(this.handshakeTimer){clearTimeout(this.handshakeTimer);this.handshakeTimer=undefined;}
       if(this.disconnectTimer){clearTimeout(this.disconnectTimer);this.disconnectTimer=undefined;}
       this.send({type:'device.hello',payload:{deviceName:this.config.deviceName,platform:platform(),clientVersion:codeVersion(),protocolVersion:PROTOCOL_VERSION}});
-      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1']}});
+      this.send({type:'device.capabilities',payload:{capabilities:['filesystem','foreground','batch','background','archive','network','system','transfer-inline','browser-v1',REMOTE_DOWNLOAD_CAPABILITY]}});
+      this.remoteDownloads.setConnected(true);
       if(this.ws?.readyState===WebSocket.OPEN){
         this.heartbeatSentAt=performance.now();
         this.heartbeatAwaiting=true;
@@ -587,8 +623,29 @@ export class ClientDaemon extends EventEmitter {
       return;
     }
     if(m.type==='control.ack'){
+      if (this.downloadReportAcks.get(m.operationId) === m.payload.inReplyTo) {
+        this.downloadReportAcks.delete(m.operationId);
+        this.remoteDownloads.acknowledge(m.operationId);
+        return;
+      }
       const id=this.resultAckIds.get(m.payload.inReplyTo);
       if(id){this.resultAckIds.delete(m.payload.inReplyTo);this.volatileResults.delete(id);this.db.prepare('DELETE FROM unacked_results WHERE operation_id=?').run(id);}
+      return;
+    }
+    if (m.type === 'remote-download.lease-result') {
+      this.downloadLeases.get(m.payload.inReplyTo)?.(m.payload);
+      return;
+    }
+    if (m.type === 'remote-download.command') {
+      let result;
+      try {
+        const grantId = m.payload.action === 'start' ? m.payload.job.grantId : m.payload.grantId;
+        if ((this.revokedDesktopGrants.get(grantId) ?? 0) > Date.now()) throw new DownloadError('FORBIDDEN');
+        result = this.remoteDownloads.command(m.payload);
+      } catch (error) {
+        result = { errorCode: error instanceof DownloadError ? error.code : 'REMOTE_DOWNLOAD_INTERNAL' };
+      }
+      this.send({ type: 'remote-download.reply', payload: { inReplyTo: m.messageId, ...result } });
       return;
     }
     if(m.type==='operation.dispatch')await this.dispatch(m);

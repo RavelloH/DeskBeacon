@@ -1,6 +1,11 @@
 ﻿import { DurableObject } from "cloudflare:workers";
 import { createPreview,previewFromEdges,LIMITS, PROTOCOL_VERSION, ProtocolMessageSchema, RemoteSecretFilter, redactRemoteSecrets, type ProtocolMessage } from "@deskbeacon/protocol";
 import type { Env, DeviceRecord } from "./env.js";
+import { REMOTE_DOWNLOAD_CAPABILITY, remoteDownloadCommand, remoteDownloadLease } from '@deskbeacon/protocol';
+import type { RemoteDownloadProgress } from '@deskbeacon/protocol';
+
+type DeviceAttachment = { epoch: number; deviceId?: string; ownerId?: string; browser?: boolean; remoteDownload?: boolean };
+type DownloadReply = { progress?: RemoteDownloadProgress | undefined; errorCode?: string | undefined };
 
 type Waiter = {
   resolve:(value:Record<string,unknown>)=>void;
@@ -29,6 +34,7 @@ export class DeviceSession extends DurableObject<Env> {
   // These exist only while a synchronous MCP request is alive. No polling or alarms.
   private socketWaiters=new Set<(socket:WebSocket)=>void>();
   private pendingDispatches=new Map<string,{send:(socket:WebSocket)=>void;attempts:number;browser:boolean}>();
+  private downloadWaiters = new Map<string, { socket: WebSocket; id: string; resolve: (result: DownloadReply) => void }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -187,6 +193,7 @@ export class DeviceSession extends DurableObject<Env> {
       return json({revoked:true});
     }
     if(pathname==="/desktop/revoke")return this.revokeDesktop(request);
+    if(pathname==="/remote-download")return this.remoteDownload(request);
     if (pathname === "/connect") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json(failure("INVALID_INPUT","Expected WebSocket upgrade"),426);
       const deviceId = request.headers.get("x-device-id");
@@ -209,7 +216,7 @@ export class DeviceSession extends DurableObject<Env> {
       }
       for(const old of this.ctx.getWebSockets()) if(old.readyState===WebSocket.OPEN) old.close(4001,"reconnected");
       this.ctx.storage.sql.exec("INSERT INTO state(key,value) VALUES('epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", String(next));
-      server.serializeAttachment({ epoch:next, deviceId });
+      server.serializeAttachment({ epoch:next, deviceId, ownerId:request.headers.get('x-owner-id') ?? undefined });
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify({ version:PROTOCOL_VERSION, type:"device.ready", messageId:crypto.randomUUID(),
         deviceId:"self", connectionEpoch:next, payload:{ready:true,...(record?.label?{deviceName:record.label}:{})} }));
@@ -236,6 +243,77 @@ export class DeviceSession extends DurableObject<Env> {
     }
     if(pathname==="/status") return json({ online:!!this.currentSocket(),epoch:this.epoch() });
     return new Response("Not found",{status:404});
+  }
+
+  private async remoteDownload(request: Request) {
+    if (request.method !== 'POST') return json({ errorCode: 'INVALID_INPUT' }, 405);
+    const body = await request.json<{ ownerId?: string; oauthGrantId?: string; command?: unknown }>().catch(() => undefined);
+    const command = remoteDownloadCommand.safeParse(body?.command);
+    if (!body?.ownerId || !command.success) return json({ errorCode: 'INVALID_INPUT' }, 400);
+    const socket = this.currentSocket();
+    if (!socket) return json({ errorCode: 'DEVICE_OFFLINE' });
+    const attachment = socket.deserializeAttachment() as DeviceAttachment;
+    if (attachment.ownerId !== body.ownerId) return json({ errorCode: 'FORBIDDEN' });
+    if (!attachment.remoteDownload) return json({ errorCode: 'REMOTE_DOWNLOAD_VERSION_REQUIRED' });
+    const payload = command.data;
+    const grantId = payload.action === 'start' ? payload.job.grantId : payload.grantId;
+    const id = payload.action === 'start' ? payload.job.downloadId : payload.downloadId;
+    if (this.grantRevoked(grantId, body.oauthGrantId)) return json({ errorCode: 'FORBIDDEN' });
+    if (payload.action === 'start') {
+      if (!body.oauthGrantId || payload.job.deviceId !== attachment.deviceId) return json({ errorCode: 'FORBIDDEN' });
+      this.ctx.storage.sql.exec('INSERT OR IGNORE INTO desktop_grant_links(grant_id,oauth_grant_id) VALUES(?,?)', grantId, body.oauthGrantId);
+    }
+    if (this.downloadWaiters.size >= 32) return json({ errorCode: 'REMOTE_DOWNLOAD_BUSY' });
+    const messageId = crypto.randomUUID();
+    return json(await new Promise<DownloadReply>(resolve => {
+      const timer = setTimeout(() => finish({ errorCode: 'REMOTE_DOWNLOAD_ACK_UNKNOWN' }), 2_500);
+      const finish = (result: DownloadReply) => {
+        clearTimeout(timer);
+        this.downloadWaiters.delete(messageId);
+        resolve(result);
+      };
+      this.downloadWaiters.set(messageId, { socket, id, resolve: finish });
+      try {
+        socket.send(JSON.stringify({ version: PROTOCOL_VERSION, type: 'remote-download.command',
+          messageId, deviceId: attachment.deviceId, connectionEpoch: attachment.epoch, payload }));
+      } catch {
+        finish({ errorCode: 'REMOTE_DOWNLOAD_ACK_UNKNOWN' });
+      }
+    }));
+  }
+
+  private async remoteDownloadEvent(ws: WebSocket, attachment: DeviceAttachment,
+    msg: Extract<ProtocolMessage, { type: 'remote-download.lease' | 'remote-download.report' }>) {
+    const binding = this.env.REMOTE_TRANSFERS;
+    if (!attachment.ownerId || !attachment.remoteDownload || !attachment.deviceId || !binding) return;
+    const report = msg.type === 'remote-download.report';
+    const { grantId } = msg.payload;
+    const reply = (result: { lease?: unknown; errorCode?: string }) => {
+      if (ws !== this.currentSocket()) return;
+      ws.send(JSON.stringify({ version: PROTOCOL_VERSION, type: 'remote-download.lease-result',
+        messageId: crypto.randomUUID(), deviceId: attachment.deviceId, connectionEpoch: attachment.epoch,
+        payload: { inReplyTo: msg.messageId, ...result } }));
+    };
+    if (this.grantRevoked(grantId)) {
+      if (!report) reply({ errorCode: 'FORBIDDEN' });
+      return;
+    }
+    try {
+      const stub = binding.get(binding.idFromName(attachment.ownerId));
+      const response = await stub.fetch('https://transfer.internal/' + (report ? 'device-report' : 'device-lease'), {
+        method: 'POST', body: JSON.stringify({ ...msg.payload, deviceId: attachment.deviceId }),
+      });
+      if (report) {
+        if (response.ok && ws === this.currentSocket()) this.ackCommit(ws, msg.messageId, msg.payload.progress.downloadId);
+        return;
+      }
+      const result = await response.json<{ errorCode?: string; lease?: unknown }>();
+      if (this.grantRevoked(grantId)) return reply({ errorCode: 'FORBIDDEN' });
+      const lease = remoteDownloadLease.safeParse(result.lease);
+      reply(lease.success ? { lease: lease.data } : { errorCode: result.errorCode ?? 'REMOTE_STORAGE_UNAVAILABLE' });
+    } catch {
+      if (!report) reply({ errorCode: 'REMOTE_STORAGE_UNAVAILABLE' });
+    }
   }
 
   private readHistory(body: Rpc): Record<string,unknown> {
@@ -406,7 +484,7 @@ export class DeviceSession extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws:WebSocket, raw:string|ArrayBuffer) {
-    const attachment=ws.deserializeAttachment() as {epoch:number;deviceId?:string;browser?:boolean}|null;
+    const attachment=ws.deserializeAttachment() as DeviceAttachment|null;
     if(!attachment || attachment.epoch!==this.epoch()) {ws.close(4001,"stale device connection");return;}
     // File bytes are NEVER persisted; unsupported binary data must not be echoed into text tables.
     if(typeof raw!=="string") return;
@@ -418,7 +496,7 @@ export class DeviceSession extends DurableObject<Env> {
     if(msg.type==="device.hello") return;
     if(msg.type==='device.capabilities'){
       const browser=msg.payload.capabilities.includes('browser-v1');
-      ws.serializeAttachment({...attachment,browser});
+      ws.serializeAttachment({...attachment,browser,remoteDownload:msg.payload.capabilities.includes(REMOTE_DOWNLOAD_CAPABILITY)});
       for(const notify of [...this.socketWaiters])notify(ws);
       if(browser&&attachment.browser===undefined)this.replayDispatches(ws,true);
       if(!browser){
@@ -428,6 +506,16 @@ export class DeviceSession extends DurableObject<Env> {
             {disposition:{delivery:'delivered_unverified',retry:'unsafe'}}),'failed');
         }
       }
+      return;
+    }
+    if (msg.type === 'remote-download.reply') {
+      const pending = this.downloadWaiters.get(msg.payload.inReplyTo);
+      if (pending?.socket === ws && (!msg.payload.progress || pending.id === msg.payload.progress.downloadId))
+        pending.resolve(msg.payload);
+      return;
+    }
+    if (msg.type === 'remote-download.lease' || msg.type === 'remote-download.report') {
+      await this.remoteDownloadEvent(ws, attachment, msg);
       return;
     }
     if(msg.type==="device.rename"){

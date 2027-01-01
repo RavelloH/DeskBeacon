@@ -6,3 +6,4 @@ export * from './tools.js';
 export * from './batch.js';
 export * from './batch-executor.js';
 export * from './remote-secrets.js';
+export * from './remote-download.js';

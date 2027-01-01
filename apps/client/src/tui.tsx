@@ -23,7 +23,8 @@ import {commandPalette,parseCommand,type Option} from './command-palette.js';
 
 type Task={id:string;description:string;start:number;kind:'foreground'|'background';
  actorName?:string|null;grantId?:string;requestJson?:string|null;cwd?:string|null};
-type Transfer={id:string;status:string;bytes:number;path:string;totalBytes?:number;start?:number};
+type Transfer={id:string;status:string;bytes:number;path:string;totalBytes?:number;start?:number;
+ speed?:number|null;eta?:number|null;phase?:string};
 type Status={
  state:string;deviceName:string;deviceId:string;server?:string;runtimeMode?:string;uptimeMs:number;
  memoryBytes:number;availableMemoryBytes:number;totalMemoryBytes:number;
@@ -566,14 +567,20 @@ export function App({demoScenario,mouseEvents,terminalTitle='DeskBeacon',onInten
    status:'running',time:t.start,request_json:t.requestJson??null,cwd:t.cwd??null}};
  }),
   ...(status?.transfers??[]).filter(t=>t.status==='running').map(t=>({
-   id:t.id,title:t.path,start:t.start??tick,kind:'transfer',entry:undefined,
+   id:t.id,title:t.phase ? [
+    ({ queued:'排队', downloading:'下载中', verifying:'校验中', committing:'保存中', waiting:'等待连接' } as Record<string,string>)[t.phase],
+    t.totalBytes && Math.floor(t.bytes/t.totalBytes*100)+'%',
+    t.speed && (t.speed/1024**2).toFixed(1)+' MiB/s',
+    t.eta!=null && '约 '+liveElapsed(t.eta*1000),
+    t.path,
+   ].filter(Boolean).join(' · ') : t.path,start:t.start??tick,kind:'transfer',entry:undefined,
    ...(t.totalBytes?{progress:Math.min(100,Math.max(0,Math.round(t.bytes/t.totalBytes*100)))}:{})}))];
  const task=tasks.find(t=>t.id===taskId)??tasks[0];
  useEffect(()=>{
   if(!tasks.length){if(focus==='tasks')setFocus('activity');setDetailTask(false);}
  },[tasks.length,focus]);
  const taskIndex=Math.max(0,tasks.findIndex(t=>t.id===task?.id));
- const taskEntry=task?{...(task.entry??{id:task.id,grant_id:'',tool:task.kind==='transfer'?'transfer_upload':'exec_background',description:task.title}),
+ const taskEntry=task?{...(task.entry??{id:task.id,grant_id:'',tool:task.kind==='transfer'?'transfer_download':'exec_background',description:task.title}),
   status:'running',time:task.start,finished_at:null,duration_ms:null}:undefined;
  const baseEntry=detailTask?taskEntry:selected;
  // DETAIL is rendered solely from the bounded journal snapshot. No delayed

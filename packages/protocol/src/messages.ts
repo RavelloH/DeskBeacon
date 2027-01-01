@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { LIMITS, PROTOCOL_VERSION } from './constants.js';
+import { remoteDownloadCommand, remoteDownloadError, remoteDownloadLease, remoteDownloadProgress } from './remote-download.js';
 
 const Id = z.string().min(1).max(128);
 const IsoDate = z.string().datetime({ offset: true });
@@ -29,6 +30,19 @@ export const ProtocolMessageSchema = z.discriminatedUnion('type', [
   z.object({ ...Base, type: z.literal('device.rename'), payload: z.object({ name: z.string().trim().min(1).max(128) }).strict() }).strict(),
   z.object({ ...Base, type: z.literal('device.name.updated'), payload: z.object({ name: z.string().min(1).max(128), inReplyTo: Id }).strict() }).strict(),
   z.object({ ...Base, type: z.literal('desktop.grant.revoked'), payload: z.object({ grantId: Id, expiresAt: IsoDate }).strict() }).strict(),
+  z.strictObject({ ...Base, type: z.literal('remote-download.command'), payload: remoteDownloadCommand }),
+  z.strictObject({ ...Base, type: z.literal('remote-download.reply'), payload: z.strictObject({
+    inReplyTo: Id, progress: remoteDownloadProgress.optional(), errorCode: remoteDownloadError.optional(),
+  }) }),
+  z.strictObject({ ...Base, type: z.literal('remote-download.report'), payload: z.strictObject({
+    grantId: Id, transferId: z.uuid(), progress: remoteDownloadProgress,
+  }) }),
+  z.strictObject({ ...Base, type: z.literal('remote-download.lease'), payload: z.strictObject({
+    grantId: Id, transferId: z.uuid(), downloadId: z.uuid(),
+  }) }),
+  z.strictObject({ ...Base, type: z.literal('remote-download.lease-result'), payload: z.strictObject({
+    inReplyTo: Id, lease: remoteDownloadLease.optional(), errorCode: remoteDownloadError.optional(),
+  }) }),
   z.object({ ...OperationBase, type: z.literal('operation.dispatch'), grantId: Id, actorName: z.string().max(80).optional(), expiresAt: IsoDate, requestHash: z.string().regex(/^[a-f0-9]{64}$/), toolName: z.string().min(1).max(64), input: z.record(z.string(), JsonValue) }).strict(),
   z.object({ ...OperationBase, type: z.literal('operation.accepted'), payload: z.object({ acceptedAt: IsoDate }).strict() }).strict(),
   z.object({ ...OperationBase, type: z.literal('operation.started'), payload: z.object({ startedAt: IsoDate }).strict() }).strict(),

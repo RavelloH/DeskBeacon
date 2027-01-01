@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Tool } from '@modelcontextprotocol/server';
+import { remoteDownloadTarget } from '@deskbeacon/protocol';
 
 const MiB = 1024 ** 2;
 export const GiB = 1024 * MiB;
@@ -66,17 +67,25 @@ export const remoteActions = {
     example: { transferId: '00000000-0000-4000-8000-000000000001', phase: 'upload' },
   },
   download: {
-    summary: 'Issue or renew an ETag-bound GET URL. Report success separately.',
-    schema: z.strictObject({
-      transferId: id, mode: z.literal('url').default('url'),
-      downloadId: id.optional(), idempotencyKey: idempotencyKey.optional(),
-    }).refine(value => !(value.downloadId && value.idempotencyKey), 'Choose downloadId or idempotencyKey.'),
+    summary: 'Start a device background download (mode=device) or issue a GET URL (mode=url).',
+    schema: z.union([
+      z.strictObject({
+        transferId: id, mode: z.literal('url').default('url'),
+        downloadId: id.optional(), idempotencyKey: idempotencyKey.optional(),
+      }).refine(value => !(value.downloadId && value.idempotencyKey), 'Choose downloadId or idempotencyKey.'),
+      remoteDownloadTarget.extend({ transferId: id, mode: z.literal('device'), idempotencyKey: idempotencyKey.optional() }),
+    ]),
     example: { transferId: '00000000-0000-4000-8000-000000000001', mode: 'url' },
   },
   status: {
-    summary: 'Read only this grant’s transfer metadata or reported download status.',
+    summary: 'Read this grant’s transfer metadata. Pass downloadId for live device progress, speed and ETA.',
     schema: z.strictObject({ transferId: id, downloadId: id.optional() }),
     example: { transferId: '00000000-0000-4000-8000-000000000001' },
+  },
+  cancel: {
+    summary: 'Stop a device background download without deleting the R2 object.',
+    schema: z.strictObject({ transferId: id, downloadId: id }),
+    example: { transferId: '00000000-0000-4000-8000-000000000001', downloadId: '00000000-0000-4000-8000-000000000002' },
   },
   list: {
     summary: 'List this grant’s transfers with filters and a stable cursor.',
@@ -132,7 +141,7 @@ export function remoteHelp(action?: string): Record<string, unknown> | undefined
     action, description: summary, argsSchema: z.toJSONSchema(schema, { io: 'input' }),
     example: { action, args: example }, authorization: 'deskbeacon:agent',
     availability: 'Requires a configured private R2 bucket.',
-    result: 'Bytes travel directly between the caller and R2. Download verification is reported by the receiver.',
-    recovery: 'Use status to check the transfer, then renew a URL for an existing upload or download session.',
+    result: 'Bytes travel directly to or from R2. Device downloads return an ID immediately, verify the file, and report completion automatically. URL downloads require explicit completion.',
+    recovery: 'Check status. Reuse the idempotency key to retry device admission, or renew a URL for an existing URL session.',
   };
 }

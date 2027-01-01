@@ -1,6 +1,7 @@
 import type { RemoteInput } from './remote-transfer-contract.js';
 import { DEFAULT_PART_BYTES, MAX_PARTS, MAX_PART_BYTES } from './remote-transfer-contract.js';
 import type { R2Part } from './remote-transfer-r2.js';
+import type { RemoteDownloadProgress } from '@deskbeacon/protocol';
 
 const minute = 60_000;
 export const RETRY_MS = 10_000;
@@ -17,6 +18,8 @@ export interface Download {
   expiresAt: number;
   receivedBytes?: number;
   sha256?: string;
+  device?: { id: string; fingerprint: string; oauthGrantId?: string };
+  terminal?: RemoteDownloadProgress;
 }
 
 export interface Transfer {
@@ -113,8 +116,10 @@ export function publicDownload(download: Download) {
     createdAt: timestamp(download.createdAt),
     expiresAt: timestamp(download.expiresAt),
     receivedBytes: download.receivedBytes,
-    reportedSha256: download.sha256,
-    verification: 'report-only',
-    progressSource: 'external-report',
+    ...(download.device ? {
+      mode: 'device', deviceId: download.device.id, verifiedSha256: download.sha256,
+      verification: 'device', progressSource: download.terminal ? 'device' : 'unavailable',
+      ...(download.terminal && { progress: download.terminal }),
+    } : { reportedSha256: download.sha256, verification: 'report-only', progressSource: 'external-report' }),
   };
 }

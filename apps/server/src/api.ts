@@ -120,10 +120,16 @@ export function makeMcpServer(env: Env, grantId: string, actorName?: string, oau
       if (!ownerId || !transfers) return mcpResult(secureError('REMOTE_TRANSFER_NOT_CONFIGURED', 'Remote transfer storage is not configured.'));
       const call = parseRemoteRequest(input);
       if (!call) return mcpResult(secureError('INVALID_INPUT', 'Invalid arguments. Call help for remote_transfer and the action.'));
+      const deviceDownload = call.action === 'download' && call.args.mode === 'device';
+      const oauthGrantId = deviceDownload && lookupOAuthGrant ? await lookupOAuthGrant() : undefined;
+      if (deviceDownload && (!oauthGrantId || !oauth)) return mcpResult(secureError('FORBIDDEN', 'Agent grant is no longer available.'));
+      if (call.action === 'download' && call.args.mode === 'device' && oauth &&
+          !activeDeviceClientIds(await listOwnerGrants(oauth)).has(call.args.deviceId))
+        return mcpResult(secureError('FORBIDDEN', 'Device is not authorized.'));
       const stub = transfers.get(transfers.idFromName(ownerId));
       try {
         const response = await stub.fetch('https://transfer.internal/rpc', {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ grant: grantId, call }),
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ grant: grantId, ownerId, oauthGrantId, call }),
         });
         return mcpResult(await response.json() as Record<string, unknown>);
       } catch {
@@ -177,7 +183,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: ApiCtx, 
     };
     await env.OAUTH_KV.put(key, JSON.stringify(record));
     const stub = env.DEVICE_SESSIONS.get(env.DEVICE_SESSIONS.idFromName(props.deviceId));
-    return stub.fetch(new Request("https://device.internal/connect", { headers: { upgrade: "websocket", "x-device-id": props.deviceId } }));
+    return stub.fetch(new Request("https://device.internal/connect", { headers: { upgrade: "websocket", "x-device-id": props.deviceId, "x-owner-id": props.ownerId } }));
   }
   if (pathname === "/device/info") {
     if (props?.kind !== "device" || !scopes.includes(scopeDevice)) return Response.json({ error: "FORBIDDEN" }, { status: 403 });

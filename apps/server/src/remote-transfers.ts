@@ -1,5 +1,5 @@
-import { redactRemoteSecrets } from '@deskbeacon/protocol';
-import type { Env } from './env.js';
+import { redactRemoteSecrets, remoteDownloadProgress, type RemoteDownloadCommand, type RemoteDownloadProgress } from '@deskbeacon/protocol';
+import { deviceStub, type Env } from './env.js';
 import { GiB, PUT_LIMIT, parseRemoteRequest, type RemoteInput, type RemoteRequest } from './remote-transfer-contract.js';
 import { R2Client, R2Error, r2Settings } from './remote-transfer-r2.js';
 import {
@@ -51,7 +51,7 @@ export class RemoteTransfers {
   readonly #urlTtl: number;
   #busy = false;
 
-  constructor(state: DurableObjectState, env: Env) {
+  constructor(state: DurableObjectState, private readonly env: Env) {
     this.#storage = state.storage;
     const settings = r2Settings(env);
     this.#r2 = settings && new R2Client(settings);
@@ -64,10 +64,13 @@ export class RemoteTransfers {
   }
 
   async fetch(request: Request): Promise<Response> {
-    if (request.method !== 'POST' || new URL(request.url).pathname !== '/rpc') {
+    const path = new URL(request.url).pathname;
+    if (request.method !== 'POST') {
       return Response.json(errorResult('INVALID_INPUT', 'Invalid remote transfer request.'), { status: 400 });
     }
-    const input = await request.json<{ grant?: unknown; call?: unknown }>().catch(() => undefined);
+    if (path === '/device-lease' || path === '/device-report') return this.deviceEvent(path, request);
+    if (path !== '/rpc') return new Response(null, { status: 404 });
+    const input = await request.json<{ grant?: unknown; call?: unknown; ownerId?: string; oauthGrantId?: string }>().catch(() => undefined);
     const call = parseRemoteRequest(input?.call);
     if (typeof input?.grant !== 'string' || !input.grant || input.grant.length > 128 || !call) {
       return Response.json(errorResult('INVALID_INPUT', 'Invalid remote transfer arguments.'), { status: 400 });
@@ -76,7 +79,7 @@ export class RemoteTransfers {
     this.#busy = true;
     try {
       if (!this.#r2) fault('REMOTE_TRANSFER_NOT_CONFIGURED', 'Remote transfer storage is not configured.');
-      return Response.json(await this.execute(input.grant, call));
+      return Response.json(await this.execute(input.grant, call, input.ownerId, input.oauthGrantId));
     } catch (error) {
       if (error instanceof TransferError) return Response.json(errorResult(error.code, error.message));
       if (error instanceof R2Error) {
@@ -93,7 +96,7 @@ export class RemoteTransfers {
     }
   }
 
-  private async execute(grant: string, call: RemoteRequest) {
+  private async execute(grant: string, call: RemoteRequest, ownerId?: string, oauthGrantId?: string) {
     if (call.action === 'create') return this.create(grant, call.args);
     if (call.action === 'list') return this.list(grant, call.args);
     const record = await this.#storage.get<Transfer>(PREFIX + call.args.transferId);
@@ -105,7 +108,14 @@ export class RemoteTransfers {
     switch (call.action) {
       case 'upload_urls': return this.uploadUrls(record, call.args.partNumbers);
       case 'complete': return call.args.phase === 'upload' ? this.finishUpload(record) : this.finishDownload(record, call.args);
-      case 'download': return this.download(record, call.args);
+      case 'download': return call.args.mode === 'device'
+        ? this.startDeviceDownload(record, call.args, ownerId, oauthGrantId) : this.download(record, call.args);
+      case 'cancel': {
+        const download = assertDownload(record, call.args.downloadId);
+        if (!download.device || !ownerId) fault('INVALID_INPUT', 'Cancel requires a device download.');
+        return { ...publicTransfer(record), download: download.status === 'issued'
+          ? await this.queryDevice(record, download, ownerId, 'cancel') : publicDownload(download) };
+      }
       case 'status': {
         const download = call.args.downloadId && assertDownload(record, call.args.downloadId);
         const observeParts = record.uploadMode === 'multipart' && record.uploadId &&
@@ -113,7 +123,8 @@ export class RemoteTransfers {
         const parts = observeParts ? await this.r2.listParts(record.key, record.uploadId!) : undefined;
         return {
           ...publicTransfer(record),
-          ...(download && { download: publicDownload(download) }),
+          ...(download && { download: download.device && download.status === 'issued' && ownerId
+            ? await this.queryDevice(record, download, ownerId, 'status') : publicDownload(download) }),
           ...(parts && {
             presentParts: parts.length,
             presentBytes: parts.reduce((sum, part) => sum + part.size, 0),
@@ -121,7 +132,7 @@ export class RemoteTransfers {
           }),
         };
       }
-      case 'delete': return this.delete(record, call.args.force);
+      case 'delete': return this.delete(record, call.args.force, ownerId);
     }
   }
 
@@ -278,14 +289,14 @@ export class RemoteTransfers {
     return publicTransfer(record);
   }
 
-  private async download(record: Transfer, input: RemoteInput<'download'>) {
+  private async download(record: Transfer, input: Extract<RemoteInput<'download'>, { mode: 'url' }>) {
     if (record.expiresAt <= Date.now()) fault('REMOTE_TRANSFER_EXPIRED', 'Transfer has expired.');
     if (record.uploadMode === 'put' && record.status === 'awaiting_upload') await this.finishUpload(record);
     if (record.status !== 'ready' || !record.etag) fault('REMOTE_TRANSFER_CONFLICT', 'Transfer is not ready.');
     const idempotency = input.idempotencyKey && await hash(input.idempotencyKey);
     let download = input.downloadId ? assertDownload(record, input.downloadId) :
       idempotency ? record.downloads.find(attempt => attempt.idempotency === idempotency) : undefined;
-    if (download && download.status !== 'issued') {
+    if (download && (download.status !== 'issued' || download.device)) {
       fault('REMOTE_TRANSFER_CONFLICT', 'Download session has ended. Start a new download session.');
     }
     if (!download) {
@@ -313,8 +324,11 @@ export class RemoteTransfers {
     };
   }
 
-  private async finishDownload(record: Transfer, input: Extract<RemoteInput<'complete'>, { phase: 'download' }>) {
+  private async finishDownload(record: Transfer, input: Extract<RemoteInput<'complete'>, { phase: 'download' }>,
+    progress?: RemoteDownloadProgress) {
     const download = assertDownload(record, input.downloadId);
+    if (Boolean(download.device) !== Boolean(progress))
+      fault('REMOTE_TRANSFER_CONFLICT', 'Only the device can confirm a device download.');
     const target = input.result === 'succeeded' ? 'completed' : input.result;
     if (download.status !== 'issued') {
       if (download.status === target && download.receivedBytes === input.receivedBytes && download.sha256 === input.sha256) {
@@ -328,6 +342,7 @@ export class RemoteTransfers {
       fault('REMOTE_DOWNLOAD_MISMATCH', 'Reported size or SHA-256 does not match the transfer.');
     }
     download.status = target;
+    if (progress) download.terminal = progress;
     if (input.receivedBytes !== undefined) download.receivedBytes = input.receivedBytes;
     if (input.sha256 !== undefined) download.sha256 = input.sha256;
     if (target === 'completed' && record.retention === 'after_download') {
@@ -338,6 +353,123 @@ export class RemoteTransfers {
       await this.save(record);
     }
     return { ...publicTransfer(record), download: publicDownload(download) };
+  }
+
+  private async deviceCommand(ownerId: string, deviceId: string, command: RemoteDownloadCommand, oauthGrantId?: string) {
+    try {
+      const response = await deviceStub(this.env, deviceId).fetch('https://device.internal/remote-download', {
+        method: 'POST', body: JSON.stringify({ ownerId, command, oauthGrantId }),
+      });
+      return await response.json<{ errorCode?: string; progress?: RemoteDownloadProgress }>();
+    } catch {
+      return { errorCode: 'REMOTE_DOWNLOAD_ACK_UNKNOWN' };
+    }
+  }
+
+  private async queryDevice(record: Transfer, download: Download, ownerId: string, action: 'status' | 'cancel') {
+    const result = await this.deviceCommand(ownerId, download.device!.id, {
+      action, downloadId: download.id, grantId: record.grant,
+    }, download.device!.oauthGrantId);
+    if (result.progress && result.progress.totalBytes === record.expectedBytes) {
+      await this.acceptDeviceProgress(record, download, result.progress);
+      return { ...publicDownload(download), progress: result.progress, progressSource: 'device',
+        status: download.status === 'issued' ? result.progress.status : download.status };
+    }
+    return { ...publicDownload(download), errorCode: result.errorCode ?? 'REMOTE_DOWNLOAD_ACK_UNKNOWN' };
+  }
+
+  private async startDeviceDownload(record: Transfer, input: Extract<RemoteInput<'download'>, { mode: 'device' }>,
+    ownerId?: string, oauthGrantId?: string) {
+    if (!ownerId || !oauthGrantId) fault('FORBIDDEN', 'Agent grant is no longer available.');
+    const idempotency = input.idempotencyKey && await hash(input.idempotencyKey);
+    const fingerprint = await hash(JSON.stringify([input.deviceId, input.targetPath, input.overwrite]));
+    let download = idempotency && record.downloads.find(attempt => attempt.idempotency === idempotency) || undefined;
+    if (download && download.device?.fingerprint !== fingerprint)
+      fault('REMOTE_TRANSFER_CONFLICT', 'Idempotency key belongs to different download parameters.');
+    if (download && download.status !== 'issued') return { ...publicTransfer(record), downloadId: download.id, download: publicDownload(download) };
+    if (record.uploadMode === 'put' && record.status === 'awaiting_upload') await this.finishUpload(record);
+    if (record.status !== 'ready' || !record.etag || record.expiresAt <= Date.now())
+      fault('REMOTE_TRANSFER_CONFLICT', 'Transfer is not ready.');
+    const newSession = !download;
+    if (!download) {
+      if (record.downloads.length >= MAX_DOWNLOADS) fault('REMOTE_TRANSFER_QUOTA', 'Download session quota reached.');
+      if (record.retention === 'after_download' && record.downloads.some(attempt => attempt.status === 'issued'))
+        fault('REMOTE_TRANSFER_CONFLICT', 'An active download already owns this transfer.');
+      const now = Date.now();
+      download = {
+        id: crypto.randomUUID(), status: 'issued', createdAt: now, expiresAt: Math.min(record.expiresAt, now + DOWNLOAD_TTL_MS),
+        ...(idempotency && { idempotency }), device: { id: input.deviceId, fingerprint, oauthGrantId },
+      };
+      record.downloads.push(download);
+      await this.save(record);
+    }
+    const result = await this.deviceCommand(ownerId, input.deviceId, { action: 'start', job: {
+      deviceId: input.deviceId, targetPath: input.targetPath, overwrite: input.overwrite,
+      downloadId: download.id, transferId: record.id, grantId: record.grant, etag: record.etag,
+      sizeBytes: record.expectedBytes, expectedSha256: record.expectedSha256, expiresAt: download.expiresAt,
+    } }, oauthGrantId);
+    if (result.errorCode) {
+      // If delivery is ambiguous, preserve the ID and let status or an idempotent retry resolve it.
+      if (result.errorCode !== 'REMOTE_DOWNLOAD_ACK_UNKNOWN' && newSession) {
+        record.downloads = record.downloads.filter(attempt => attempt.id !== download!.id);
+        await this.save(record);
+      }
+      return { ...errorResult(result.errorCode, 'Device download admission did not complete. Check status before retrying.'),
+        ...(record.downloads.includes(download) && { downloadId: download.id }) };
+    }
+    if (result.progress) await this.acceptDeviceProgress(record, download, result.progress);
+    return { ...publicTransfer(record), downloadId: download.id, download: { ...publicDownload(download),
+      status: result.progress?.status ?? 'issued', progress: result.progress, progressSource: 'device' } };
+  }
+
+  private async acceptDeviceProgress(record: Transfer, download: Download, progress: RemoteDownloadProgress) {
+    if (download.status !== 'issued' || !['completed', 'failed', 'cancelled'].includes(progress.status)) return;
+    await this.finishDownload(record, {
+      phase: 'download', transferId: record.id, downloadId: download.id,
+      result: progress.status === 'completed' ? 'succeeded' : progress.status === 'failed' ? 'failed' : 'cancelled',
+      receivedBytes: progress.receivedBytes, sha256: progress.sha256,
+    }, progress);
+  }
+
+  private async deviceEvent(path: string, request: Request) {
+    const body = await request.json<{ grantId?: string; deviceId?: string; transferId?: string;
+      downloadId?: string; progress?: unknown }>().catch(() => undefined);
+    const report = path === '/device-report';
+    const progress = report ? remoteDownloadProgress.safeParse(body?.progress) : undefined;
+    const downloadId = progress?.success ? progress.data.downloadId : body?.downloadId;
+    if (!this.#r2 || !body?.grantId || !body.deviceId || !body.transferId || !downloadId || (report && !progress?.success))
+      return Response.json({ errorCode: 'INVALID_INPUT' }, { status: 400 });
+    if (this.#busy) return Response.json({ errorCode: 'REMOTE_TRANSFER_BUSY' }, { status: 503 });
+    this.#busy = true;
+    try {
+      const record = await this.#storage.get<Transfer>(PREFIX + body.transferId);
+      const download = record?.downloads.find(attempt => attempt.id === downloadId);
+      if (!record || record.grant !== body.grantId || !download || download.device?.id !== body.deviceId)
+        return Response.json({ errorCode: 'REMOTE_DOWNLOAD_NOT_FOUND' }, { status: 404 });
+      if (progress?.success) {
+        if (!['completed', 'failed', 'cancelled'].includes(progress.data.status) ||
+            progress.data.totalBytes !== record.expectedBytes || progress.data.receivedBytes > record.expectedBytes ||
+            (progress.data.status === 'completed' && !progress.data.sha256))
+          return Response.json({ errorCode: 'INVALID_INPUT' }, { status: 400 });
+        if (download.expiresAt > Date.now() && record.status === 'ready')
+          await this.acceptDeviceProgress(record, download, progress.data);
+        return Response.json({ acknowledged: true });
+      }
+      if (download.status !== 'issued' || download.expiresAt <= Date.now() || record.status !== 'ready' || !record.etag)
+        return Response.json({ errorCode: 'REMOTE_DOWNLOAD_ENDED' }, { status: 409 });
+      if (record.signed >= (record.totalParts ?? 0) * 8 + 512)
+        return Response.json({ errorCode: 'REMOTE_TRANSFER_QUOTA' }, { status: 409 });
+      const expiry = this.expiry(record, download);
+      const link = await this.r2.sign('GET', record.key, { 'if-match': record.etag }, expiry);
+      record.signed++;
+      await this.save(record);
+      return Response.json({ lease: { url: link.url, expiresAt: Date.parse(link.expiresAt) } });
+    } catch (error) {
+      if (error instanceof TransferError) return Response.json({ errorCode: error.code }, { status: 409 });
+      return Response.json({ errorCode: 'REMOTE_STORAGE_UNAVAILABLE' }, { status: 503 });
+    } finally {
+      this.#busy = false;
+    }
   }
 
   private async list(grant: string, input: RemoteInput<'list'>) {
@@ -358,12 +490,15 @@ export class RemoteTransfers {
     };
   }
 
-  private async delete(record: Transfer, force: boolean) {
+  private async delete(record: Transfer, force: boolean, ownerId?: string) {
     if (record.status === 'deleted' || record.status === 'deleting') return publicTransfer(record);
     const active = record.status === 'awaiting_upload' || record.status === 'finalizing' ||
       record.downloads.some(download => download.status === 'issued');
     if (active && !force) fault('REMOTE_TRANSFER_CONFLICT', 'Transfer is active. Set force to cancel and delete it.');
+    const devices = record.downloads.filter(download => download.device && download.status === 'issued');
     await this.beginDelete(record);
+    if (ownerId && devices.length) await Promise.all(devices.map(download => this.deviceCommand(ownerId, download.device!.id,
+      { action: 'cancel', downloadId: download.id, grantId: record.grant }, download.device!.oauthGrantId)));
     await this.tryCleanup(record);
     return publicTransfer(record);
   }
